@@ -2093,9 +2093,6 @@ def _should_block_silent_retry(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchall()
     if len(runs) < 2 or runs[0]["outcome"] not in ("timed_out", "crashed"):
         return False
-    # A failed attempt that spawned no worker is operational, not task progress.
-    if runs[0]["outcome"] == "spawn_failed":
-        return False
     if any(run["outcome"] not in ("timed_out", "crashed") for run in runs):
         return False
     latest = runs[0]
