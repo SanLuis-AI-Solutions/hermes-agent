@@ -2055,6 +2055,60 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+_SILENT_RETRY_BLOCK_REASON = "retry_without_new_state"
+
+
+def _run_left_retry_state(conn: sqlite3.Connection, task_id: str, run: sqlite3.Row) -> bool:
+    """Whether this failed run left an artifact created since its start.
+
+    Only durable board data tied to the attempt counts: comments, run-scoped
+    checkpoints, changed-files metadata, or a nonblank run summary/result.
+    """
+    run_id = int(run["id"])
+    started_at = int(run["started_at"] or 0)
+    if conn.execute(
+        "SELECT 1 FROM task_comments WHERE task_id = ? AND created_at >= ? LIMIT 1",
+        (task_id, started_at),
+    ).fetchone():
+        return True
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND run_id = ? "
+        "AND kind = 'run_checkpoint' AND created_at >= ? LIMIT 1",
+        (task_id, run_id, started_at),
+    ).fetchone():
+        return True
+    if (run["summary"] or "").strip():
+        return True
+    metadata = _kb._json_dict(run["metadata"])
+    if any(str(metadata.get(key) or "").strip() for key in ("result", "changed_files")):
+        return True
+    return False
+
+
+def _should_block_silent_retry(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Block a third identical attempt, but allow recovery signals and spawn retries."""
+    runs = conn.execute(
+        "SELECT id, outcome, started_at, ended_at, summary, metadata FROM task_runs "
+        "WHERE task_id = ? ORDER BY id DESC LIMIT 2", (task_id,),
+    ).fetchall()
+    if len(runs) < 2 or runs[0]["outcome"] not in ("timed_out", "crashed"):
+        return False
+    # A failed attempt that spawned no worker is operational, not task progress.
+    if runs[0]["outcome"] == "spawn_failed":
+        return False
+    if any(run["outcome"] not in ("timed_out", "crashed") for run in runs):
+        return False
+    latest = runs[0]
+    # Explicit human intervention is a fresh authorization to try again.
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked' "
+        "AND created_at >= ? LIMIT 1",
+        (task_id, int(latest["ended_at"] or latest["started_at"] or 0)),
+    ).fetchone():
+        return False
+    return not _run_left_retry_state(conn, task_id, latest)
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2075,6 +2129,13 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
+    if not dry_run and _should_block_silent_retry(conn, task_id):
+        # This is an escalation, not a log-only suppression: the durable block
+        # event exposes the stable machine reason to the board and operator.
+        _kb.block_task(
+            conn, task_id, kind="needs_input", reason=_SILENT_RETRY_BLOCK_REASON,
+        )
+        return False
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
