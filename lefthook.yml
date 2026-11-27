@@ -15,7 +15,10 @@ pre-commit:
   jobs:
     - name: lint python
       glob: "*.py" # glob filter
-      run: "{just} ruff {staged_files}"
+      # NOT {just}: see scripts/hook-ruff. `just` is absent here, so the {just} template
+      # fell through to a full dev-environment bootstrap whose uv download fails on this
+      # machine — the hook aborted before linting and every commit used --no-verify.
+      run: sh scripts/hook-ruff {staged_files}
 
     - name: move shims
       glob: "*.py"

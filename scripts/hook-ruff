@@ -1,0 +1,37 @@
+#!/bin/sh
+# Ruff for a git-hook job, without the environment bootstrap that made the hook dead.
+#
+# WHY THIS EXISTS: lefthook's `{just}` template resolves to scripts/hook-just, which needs
+# `just`. `just` is not on PATH on this machine, so hook-just fell through to
+# scripts/run-in-hermes-env, which builds the whole dev environment on first use. That
+# bootstrap downloads a pinned uv binary, and the download fails here:
+#   curl: (23) client returned ERROR on write of 12402 bytes
+# So every commit aborted before lint ran, and every worker learned to pass --no-verify.
+# A lint gate everyone walks around is worse than no gate: it looks like assurance.
+#
+# This wrapper keeps the good path first (real `just` when it exists) and otherwise uses
+# the ruff already installed in the checkout's own venv. Nothing is downloaded.
+#
+# Usage: sh scripts/hook-ruff <files...>          (lefthook passes staged files)
+set -u
+
+here=$(dirname "$0")
+# A job that runs under `root:` hands us a relative path; resolve against the checkout
+# so the wrapper works from any cwd (git exports GIT_DIR in linked worktrees, which is
+# exactly why the template above unsets it).
+root=$(CDPATH= cd -- "$here/.." && pwd)
+
+if command -v just >/dev/null 2>&1; then
+    exec just ruff "$@"
+fi
+
+for py in "$root/venv/Scripts/python.exe" "$root/venv/bin/python" "$root/.venv/Scripts/python.exe" "$root/.venv/bin/python"; do
+    if [ -x "$py" ] && "$py" -c "import ruff" >/dev/null 2>&1; then
+        exec "$py" -m ruff check "$@"
+    fi
+done
+
+# No ruff anywhere: fail loudly. Silence is what let this rot for weeks.
+echo "hook-ruff: no ruff found (looked for 'just' and the checkout venv)." >&2
+echo "hook-ruff: install ruff or restore 'just'; do not commit with --no-verify to hide this." >&2
+exit 1
