@@ -1,0 +1,18 @@
+== live lock state ==
+checkout_lock_path      : C:\Users\ninef\AppData\Local\hermes\hermes-agent\.git\hermes-update.lock
+exists                  : True
+body                    : ['232740', '1795886846', 'ct:1795886844.882']
+mtime                   : 2026-11-28 11:27:26
+holds_checkout_lock(self): False
+checkout_lock_held(root): False
+update_marker_path      : C:\Users\ninef\AppData\Local\hermes\.hermes-update-in-progress
+marker exists           : False
+read_live_update        : None
+update_in_progress      : False
+
+== dispatcher's own decision (_update_lock_deferral) ==
+_update_lock_deferral() : None
+
+== is the body's pid alive? ==
+pid in file             : 232740
+pid alive               : None
