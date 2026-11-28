@@ -88,6 +88,19 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
     if is_commit_build(project_root):
         return UpdateRefusal("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
 
+    # Layer 0: a dispatched worker's run is live against this tree. Installing would replace
+    # files that process is executing, so refuse while its liveness file names a live pid. A
+    # file whose pid is gone is stale and dropped by the read (a killed run cannot clean up),
+    # so a dead worker can never fence an update forever.
+    try:
+        from hermes_cli import worker_liveness
+
+        live_workers = worker_liveness.read_live(project_root)
+        if live_workers:
+            return UpdateRefusal("worker-live", worker_liveness.refusal_message(live_workers), "")
+    except Exception as exc:
+        logger.debug("Worker liveness admission check failed: %s", exc)
+
     # Layer 1: baked provenance marker — authoritative when present.
     try:
         from hermes_cli.image_provenance import read_image_provenance
