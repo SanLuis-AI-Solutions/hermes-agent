@@ -1,13 +1,18 @@
-"""A worker run fences UPDATES, never DISPATCH.
+"""The update lock fences DISPATCH; a worker's run-length protection is its own marker.
 
-Measured: a kanban worker publishes the shared ``.hermes-update-in-progress`` marker at
-launch and holds it for the life of the run (pid 232740, 1h52m), so the dispatcher read its
-own worker as "an install update" and deferred every ready card. Three guarantees:
+Round 1 tried to teach dispatch to recognise a worker's pid (``_cmdline_is_kanban_worker``,
+``_pid_is_kanban_worker_process``, ``_board_knows_worker_pid``). The reviewer rejected it:
+a worker's launch-time bootstrap runs an install tail in its OWN process under its OWN
+marker (``venv_sync.prepare_launch``, lines 494-518, reached from ``hermes_bootstrap``
+589-608), so "a worker pid holds it" is also the shape of a real tree mutation. WHOSE
+process holds the marker is not judgeable; the design fix is to stop asking.
 
-1. a marker held by a worker run does NOT defer dispatch;
-2. a marker held by a real update DOES defer dispatch (fence not weakened);
-3. reclaim + ``enforce_max_runtime`` run BEFORE the fence, so a fence cannot also disable
-   the cap that stops a runaway run (30-minute cap became 112 minutes).
+These tests pin the reverted contract:
+
+1. no classifier survives in the dispatcher (and a marker naming this very process — the
+   exact shape a worker's bootstrap publishes — still defers);
+2. a real update marker still defers, spawning nothing;
+3. reclaim + ``enforce_max_runtime`` still run BEFORE the fence (round 1's accepted half).
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ def checkout_probe(monkeypatch):
 
 @pytest.fixture
 def live_marker(kanban_home):
+    """The exact bytes a worker's bootstrap publishes for ITS OWN pid."""
     path = update_lock.update_marker_path()
     path.write_bytes(
         f"{os.getpid()}\n{int(time.time())}\n{update_lock._identity_line()}\n".encode())
@@ -72,34 +78,43 @@ def _spawn_recorder():
     return calls, spawn
 
 
-def test_the_classifier_names_a_worker_run_and_not_an_update():
-    assert kbd._cmdline_is_kanban_worker(
-        ["C:/x/venv/Scripts/python.exe", "-m", "hermes_cli.kanban_worker_client"])
-    assert not kbd._cmdline_is_kanban_worker(["hermes", "update"])
-    assert not kbd._cmdline_is_kanban_worker(["python", "-m", "hermes_cli.main", "gateway", "run"])
-    assert not kbd._cmdline_is_kanban_worker([])
+def test_no_worker_classifier_survives_in_the_dispatcher():
+    """The rejected classifier is DELETED, not merely left uncalled.
+
+    A dead classifier gets re-wired by the next person; the design says the question is
+    unanswerable, so no predicate may remain to answer it.
+    """
+    for name in ("_cmdline_is_kanban_worker", "_pid_is_kanban_worker_process",
+                 "_board_knows_worker_pid"):
+        assert not hasattr(kbd, name), f"{name} must be deleted, not left dead"
 
 
-def test_a_worker_held_marker_does_not_fence_dispatch(
+def test_a_marker_naming_this_worker_still_defers_dispatch(
     conn, all_assignees_spawnable, checkout_probe, live_marker, monkeypatch,
 ):
-    """The regression: a live marker owned by a worker run still spawns ready cards."""
-    monkeypatch.setattr(kbd, "_pid_is_kanban_worker_process", lambda pid: pid == os.getpid())
+    """A live marker owned by a worker-shaped pid still fences spawning.
+
+    Fails on f1c53b7bf87: the classifier exempted this pid and all three cards spawned.
+    Passes here: the marker defers, whichever process wrote it -- a bootstrap install tail
+    in a worker's own process is exactly what must hold dispatch back.
+    """
+    # On the rejected build this made the classifier say "a run, not an update".
+    monkeypatch.setattr(kbd, "_pid_is_kanban_worker_process", lambda pid: True, raising=False)
     ids = _ready_cards(conn, 3)
     calls, spawn = _spawn_recorder()
 
     result = kbd.dispatch_once(conn, spawn_fn=spawn)
 
-    assert live_marker.exists(), "the marker must still be live: the frozen-tick shape"
-    assert sorted(calls) == sorted(ids), "a worker run must never fence dispatch"
-    assert result.deferred_update_lock == []
+    assert live_marker.exists(), "the marker is still live: the fence must hold"
+    assert calls == [], "a live update marker must fence spawning, whoever owns it"
+    assert {task_id for task_id, _r in result.deferred_update_lock} == set(ids)
 
 
 def test_a_real_update_marker_still_fences_dispatch(
     conn, all_assignees_spawnable, checkout_probe, live_marker,
 ):
-    """The other direction: the same live marker, owned by a non-worker, still defers."""
-    assert kbd._pid_is_kanban_worker_process(os.getpid()) is False
+    """The other direction: an unrelated live marker defers, nothing spawns."""
+    assert kbd._update_lock_deferral()[0] == os.getpid()
     ids = _ready_cards(conn, 3)
     calls, spawn = _spawn_recorder()
 
@@ -107,6 +122,23 @@ def test_a_real_update_marker_still_fences_dispatch(
 
     assert calls == [], "no worker may be spawned into a real update window"
     assert {task_id for task_id, _r in result.deferred_update_lock} == set(ids)
+
+
+def test_the_checkout_hold_alone_still_fences_dispatch(
+    conn, all_assignees_spawnable, monkeypatch,
+):
+    """No marker, but the checkout kernel lock is held: a dead updater's tree still runs."""
+    monkeypatch.setattr(update_lock, "read_live_update", lambda *a, **k: None)
+    monkeypatch.setattr(update_lock, "checkout_lock_held", lambda install_root=None: True)
+    ids = _ready_cards(conn, 2)
+    calls, spawn = _spawn_recorder()
+
+    result = kbd.dispatch_once(conn, spawn_fn=spawn)
+
+    assert calls == []
+    assert {task_id for task_id, _r in result.deferred_update_lock} == set(ids)
+    assert all("processes still hold the checkout" in reason
+               for _task_id, reason in result.deferred_update_lock)
 
 
 def test_cap_enforcement_runs_before_the_update_fence(
@@ -140,23 +172,3 @@ def test_cap_enforcement_runs_before_the_update_fence(
     assert calls == []
     assert tid in result.timed_out, "the cap was not enforced because the tick was fenced"
     assert kb.get_task(conn, tid).status != "running"
-
-
-def test_a_worker_held_marker_does_not_fence_dispatch_while_the_checkout_is_held(
-    conn, all_assignees_spawnable, live_marker, monkeypatch,
-):
-    """The exact live shape: the worker holds the marker AND the checkout lock.
-
-    Measured on pid 232740 - a running worker holds the checkout, so
-    ``checkout_lock_held()`` answers True for the whole run. If the worker exemption only
-    applied when the checkout probed free, the queue would still freeze in production.
-    """
-    monkeypatch.setattr(update_lock, "checkout_lock_held", lambda install_root=None: True)
-    monkeypatch.setattr(kbd, "_pid_is_kanban_worker_process", lambda pid: pid == os.getpid())
-    ids = _ready_cards(conn, 3)
-    calls, spawn = _spawn_recorder()
-
-    result = kbd.dispatch_once(conn, spawn_fn=spawn)
-
-    assert sorted(calls) == sorted(ids), "a worker's own checkout hold must not fence dispatch"
-    assert result.deferred_update_lock == []
