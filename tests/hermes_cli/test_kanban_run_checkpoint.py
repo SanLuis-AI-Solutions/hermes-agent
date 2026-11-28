@@ -457,3 +457,30 @@ def test_an_unreadable_checkpoint_payload_never_blocks_the_cutoff_line(board):
 
     cutoff, = [b for b in comments(board) if "was cut off at its cap" in b]
     assert "no checkpoint" in cutoff
+
+def test_a_null_checkpoint_payload_is_unreadable_not_content(board):
+    """A ``null`` payload parses but says nothing, so it must not count as content.
+
+    ``json.loads('null')`` returns None and the old ``or {}`` turned that into a payload whose
+    reason was ``""`` -- indistinguishable from a real checkpoint to ``content_checkpoint_count``.
+    The result inverted the documented rule: an unreadable row *suppressed* the cutoff line
+    instead of leaving the run described as having no readable record.
+    """
+    conn = kbc.connect(Path(board))
+    try:
+        with kbc.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at)"
+                " VALUES ('t_card', 1, ?, ?, ?)",
+                (kc.EVENT_KIND, "null", int(time.time())))
+        with kbc.write_txn(conn):
+            assert kc._checkpoint_reasons(conn, "t_card", 1) == [None]
+            assert kc.content_checkpoint_count(conn, "t_card", 1) == 0
+            assert kc.timer_checkpoint_count(conn, "t_card", 1) == 0
+            assert kc.record_cutoff(conn, "t_card", 1, elapsed=1810, limit=1800,
+                                    sigkill=False) is not None
+    finally:
+        conn.close()
+
+    cutoff, = [b for b in comments(board) if "was cut off at its cap" in b]
+    assert "no checkpoint" in cutoff

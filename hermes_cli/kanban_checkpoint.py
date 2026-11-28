@@ -397,9 +397,17 @@ def _checkpoint_reasons(conn, task_id: str, run_id: int) -> list[Optional[str]]:
     out: list[Optional[str]] = []
     for row in rows:
         try:
-            out.append(str((json.loads(row[0]) or {}).get("reason") or ""))
-        except (ValueError, TypeError, AttributeError):
+            payload = json.loads(row[0])
+        except (ValueError, TypeError):
             out.append(None)
+            continue
+        # ``null`` parses, but it is not a payload. ``or {}`` used to turn it into a reason of
+        # ``""``, which ``content_checkpoint_count`` counted as content - so an unreadable row
+        # suppressed the cutoff backstop. Only a mapping can carry a reason.
+        if not isinstance(payload, dict):
+            out.append(None)
+            continue
+        out.append(str(payload.get("reason") or ""))
     return out
 
 

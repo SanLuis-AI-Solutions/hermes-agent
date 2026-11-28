@@ -17,6 +17,7 @@ import time
 from typing import TYPE_CHECKING, Any, Optional
 
 import hermes_cli.kanban_db as _kb
+from hermes_cli.kanban_checkpoint import AUTHOR as _RUNTIME_AUTHOR
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
@@ -241,13 +242,17 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
-def _checkpoint_meta(body: Optional[str]):
+def _checkpoint_meta(body: Optional[str], author: Optional[str]):
     """``(kind, run_id, reason)`` for a checkpoint/cutoff comment body, else None.
 
     The marker line is written by ``hermes_cli.kanban_checkpoint`` and carries the run the
     record belongs to, which is what lets this module tie a comment to an attempt instead of
-    trusting its position in the thread.
+    trusting its position in the thread. Only the runtime writes those markers: a comment by
+    any other author that merely *starts* with one is card content, and quoting it as run N's
+    record would let anyone who can comment put words in the dead attempt's mouth.
     """
+    if (author or "") != _RUNTIME_AUTHOR:
+        return None
     if not body or not body.strip():
         return None
     first = body.lstrip().splitlines()[0]
@@ -264,16 +269,22 @@ def _checkpoint_meta(body: Optional[str]):
 
 def _is_timer_tick(comment: Comment) -> bool:
     """A liveness tick: the process was alive, and that is all it proves."""
-    meta = _checkpoint_meta(comment.body)
+    meta = _checkpoint_meta(comment.body, comment.author)
     return bool(meta and meta[2] == "timer")
 
 
 def _content_records(comments: list[Comment], run_id: int) -> list[Comment]:
-    """Records left by ``run_id`` that name work — timer ticks are excluded by definition."""
+    """Records left by ``run_id`` that name work — timer ticks are excluded by definition.
+
+    Only a ``checkpoint`` row counts. A ``cutoff`` row is the board's own backstop note *about*
+    the attempt: counting it as content would hand a timer-only run a RESUME block the moment
+    the backstop writes, which is the false positive this gate exists to prevent.
+    """
     out = []
     for c in comments:
-        meta = _checkpoint_meta(c.body)
-        if meta is None or meta[1] != run_id or meta[2] == "timer":
+        meta = _checkpoint_meta(c.body, c.author)
+        if (meta is None or meta[0] != "checkpoint"
+                or meta[1] != run_id or meta[2] == "timer"):
             continue
         out.append(c)
     return out
@@ -283,6 +294,28 @@ def _resume_record_text(body: str) -> str:
     """A checkpoint body minus its machine marker: the part a reader can act on."""
     lines = [ln for ln in (body or "").splitlines() if not ln.lstrip().startswith("<!-- hermes-run")]
     return _ctx_cap("\n".join(lines).strip(), _CTX_MAX_COMMENT_BYTES)
+
+
+def _ctx_quote(text: str) -> list[str]:
+    """``text`` rendered as a block quote, one ``> `` prefix per line.
+
+    Summary and record bodies are model-written text: a line reading ``## Comment thread``
+    inside one would otherwise forge a section of this context and the worker cannot tell it
+    from the real one. The comment-thread render already uses this framing for the same reason;
+    the resume render matches it rather than inventing a second convention.
+    """
+    out = [f"> {ln}" if ln.strip() else ">" for ln in (text or "").splitlines()]
+    return out or [">"]
+
+
+def _ctx_code_span(text: Optional[str]) -> str:
+    """``text`` made safe to sit inside a single-backtick span.
+
+    A backtick in a git subject closes the span early, and everything after it renders as live
+    prose; a newline breaks the span the same way. The resume render is the only caller, so this
+    stays local to it instead of becoming a board-wide escaping helper.
+    """
+    return re.sub(r"[`\r\n]+", " ", text or "").strip()
 
 
 def _git_head(workspace_path: Optional[str]) -> Optional[str]:
@@ -372,13 +405,13 @@ def _ctx_resume(lines: list[str], conn: sqlite3.Connection, task: Task, now: int
     if _git_ref_moved(git, head):
         lines.append(
             f"**Different head — the tree moved since it ran.** Its last `git:` reading is "
-            f"`{git.split()[0]}`, but this checkout is at `{head}`. That record describes an "
+            f"`{_ctx_code_span(git.split()[0])}`, but this checkout is at `{head}`. That record describes an "
             f"earlier tree: treat nothing in it as current or as already done here until you "
             f"re-verify it against this head."
         )
     if summary:
         lines.append("**Last summary it wrote:**")
-        lines.append(_ctx_cap(summary))
+        lines.extend(_ctx_quote(_ctx_cap(summary)))
     if records:
         shown, omitted = _ctx_tail(records, _CTX_MAX_RESUME_RECORDS, "record")
         lines.append(
@@ -389,10 +422,10 @@ def _ctx_resume(lines: list[str], conn: sqlite3.Connection, task: Task, now: int
             lines.append(omitted)
         for rec in shown:
             lines.append(f"- at {_ctx_stamp(rec.created_at, now)}:")
-            lines.append(_resume_record_text(rec.body))
+            lines.extend(_ctx_quote(_resume_record_text(rec.body)))
     lines.append(
         "**Where to start:** "
-        + (f"`{git}` — the previous attempt's own last git reading; confirm it with "
+        + (f"`{_ctx_code_span(git)}` — the previous attempt's own last git reading; confirm it with "
            f"`git -C {task.workspace_path or '.'} log -1` before building on it."
            if git else
            "the previous attempt recorded no git/file state, so re-read the workspace first "
@@ -400,7 +433,8 @@ def _ctx_resume(lines: list[str], conn: sqlite3.Connection, task: Task, now: int
     )
     lines.append(
         f"**What remains:** attempt {last.id} ended without completing or handing off"
-        + (f" (`{_ctx_cap(last.error, 200)}`)" if last.error and last.error.strip() else "")
+        + (f" (`{_ctx_code_span(_ctx_cap(last.error, 200))}`)"
+           if last.error and last.error.strip() else "")
         + f"; the card is still **{task.status}**. Whatever the body above still requires is "
           f"outstanding, and the cap it died at still applies to you."
     )

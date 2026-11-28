@@ -3935,10 +3935,14 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     resume_lines: list[str] = []
     try:
         _ctx_resume(resume_lines, conn, task, now)
+        # Inside the guard, not after it: a render that raises mid-way has already appended
+        # the ``## RESUME`` header to the scratch list, so extending outside the guard would
+        # publish a truncated block - the one outcome the scratch list exists to prevent.
+        lines.extend(resume_lines)
     except Exception:
         # A resume read may never fail a worker start.
+        resume_lines.clear()
         _log.debug("kanban: resume context unavailable for %s", task_id, exc_info=True)
-    lines.extend(resume_lines)
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
