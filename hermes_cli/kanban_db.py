@@ -3919,13 +3919,26 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import (
         _ctx_attachments, _ctx_comments, _ctx_header, _ctx_parent_results, _ctx_prior_attempts,
-        _ctx_role_history,
+        _ctx_resume, _ctx_role_history,
     )
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
     lines: list[str] = []
     _ctx_header(lines, task)
     _ctx_attachments(lines, list_attachments(conn, task_id))
+    # Immediately after the body: a retry must see "this card was already attempted and here
+    # is where it stopped" before it reads the comment thread, not 300 lines below it.
+    # Best-effort by design: resume exists to help a retry, so it may never be able to kill
+    # one. A missing table, a corrupt checkpoint payload or any other read error drops the
+    # block and the worker starts with the rest of its context intact. Rendered into a
+    # scratch list so a failure mid-render cannot leave a truncated RESUME block either.
+    resume_lines: list[str] = []
+    try:
+        _ctx_resume(resume_lines, conn, task, now)
+    except Exception:
+        # A resume read may never fail a worker start.
+        _log.debug("kanban: resume context unavailable for %s", task_id, exc_info=True)
+    lines.extend(resume_lines)
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)

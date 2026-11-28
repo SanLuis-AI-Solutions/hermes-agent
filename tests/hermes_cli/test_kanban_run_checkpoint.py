@@ -227,8 +227,8 @@ def test_record_cutoff_surfaces_a_silent_run_exactly_once(board):
 
 
 def test_a_run_that_checkpointed_gets_no_cutoff_line(board, tmp_path):
-    """The backstop defers to the worker's own record — it is a fallback, not a duplicate."""
-    assert writer(board, tmp_path).write("timer") is not None
+    """The backstop defers to the worker's own content record — it is a fallback, not a duplicate."""
+    assert writer(board, tmp_path).finish("sigterm") is not None
 
     conn = kbc.connect(Path(board))
     try:
@@ -238,6 +238,27 @@ def test_a_run_that_checkpointed_gets_no_cutoff_line(board, tmp_path):
         conn.close()
 
     assert len(comments(board)) == 1
+
+
+def test_timer_ticks_alone_do_not_suppress_the_cutoff_line(board, tmp_path):
+    """A tick is not a record: a run that only ever ticked still gets a content line at the cap.
+
+    This is the Windows cap kill — TerminateProcess never reaches the in-process SIGTERM hook,
+    so the timer is the only writer that fires. If its ticks counted as a record, a killed
+    attempt would leave nothing the next attempt could resume from.
+    """
+    assert writer(board, tmp_path).write("timer") is not None
+
+    conn = kbc.connect(Path(board))
+    try:
+        with kbc.write_txn(conn):
+            assert kc.record_cutoff(conn, "t_card", 1, elapsed=1810, limit=1800, sigkill=False)
+    finally:
+        conn.close()
+
+    cutoff, = [b for b in comments(board) if "was cut off at its cap" in b]
+    assert "timer checkpoint" in cutoff
+    assert "liveness ticks that recorded no work" in cutoff
 
 
 def test_silent_run_scores_a_long_silent_attempt_as_suspicious(board, tmp_path):
@@ -405,3 +426,34 @@ def test_a_locked_board_still_contains_the_checkpoint_failure(board, tmp_path):
     # Once the lock clears the record lands, and it carries the failure it survived.
     assert cp.write("timer") is not None
     assert "last checkpoint error" in comments(board)[-1]
+
+
+def test_an_unreadable_checkpoint_payload_never_blocks_the_cutoff_line(board):
+    """A payload nobody can parse is not a record: the backstop still fires, and never raises.
+
+    ``record_cutoff`` runs inside the dispatcher's kill txn right after ``_end_run``; an
+    exception there would abort the close of a run that is already dead. So
+    ``content_checkpoint_count`` skips corrupt payloads instead of raising -- and because it
+    skips them, they cannot suppress the cutoff line: no successor can resume from a record
+    this code cannot read.
+    """
+    conn = kbc.connect(Path(board))
+    try:
+        with kbc.write_txn(conn):
+            for payload in ("{not json", '["a list, not a mapping"]', ""):
+                conn.execute(
+                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at)"
+                    " VALUES ('t_card', 1, ?, ?, ?)",
+                    (kc.EVENT_KIND, payload, int(time.time())))
+        with kbc.write_txn(conn):
+            assert kc.content_checkpoint_count(conn, "t_card", 1) == 0
+            assert kc.record_cutoff(conn, "t_card", 1, elapsed=1810, limit=1800,
+                                    sigkill=False) is not None
+            # A retried tick still does not stack duplicate evidence.
+            assert kc.record_cutoff(conn, "t_card", 1, elapsed=1811, limit=1800,
+                                    sigkill=False) is None
+    finally:
+        conn.close()
+
+    cutoff, = [b for b in comments(board) if "was cut off at its cap" in b]
+    assert "no checkpoint" in cutoff

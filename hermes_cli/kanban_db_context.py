@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -25,6 +27,28 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+_CTX_MAX_RESUME_RECORDS = 3          # newest content checkpoints quoted in the RESUME block
+
+# --- Resume framing --------------------------------------------------------------------
+# A run that ends at its cap (or crashes) leaves its record on the card, but the comment
+# thread renders every checkpoint the same way it renders chatter ("comment from worker
+# `hermes-runtime`"). A retry therefore read the card as if nothing had been attempted and
+# started from zero while the evidence of the previous attempt sat in the thread. The RESUME
+# block below is the framing fix: the newest terminated attempt's *content* record is handed
+# to the next worker, explicitly marked as a previous attempt.
+#
+# A `timer` checkpoint is liveness telemetry ("in flight"), never content: it can prove the
+# process was alive at +10m and cannot say one thing about what it did. Timer ticks are
+# excluded from the block, they cannot satisfy "there was a previous attempt worth resuming",
+# and they are dropped from the comment thread too — so a tick's "written this run:" line can
+# never be misread as progress.
+RUN_CHECKPOINT_MARKER = "<!-- hermes-run-checkpoint v1 -->"
+RUN_CUTOFF_MARKER = "<!-- hermes-run-cutoff v1"
+# Outcomes that mean "the attempt was cut off, the card is still owed its work".
+_RESUME_OUTCOMES = frozenset({"timed_out", "crashed", "failed"})
+_RUN_ID_RE = re.compile(r"\brun=(\d+)\b")
+_REASON_RE = re.compile(r"\breason=([a-z_]+)")
+_GIT_LINE_RE = re.compile(r"^git: (.+)$", re.MULTILINE)
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -217,11 +241,183 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
+def _checkpoint_meta(body: Optional[str]):
+    """``(kind, run_id, reason)`` for a checkpoint/cutoff comment body, else None.
+
+    The marker line is written by ``hermes_cli.kanban_checkpoint`` and carries the run the
+    record belongs to, which is what lets this module tie a comment to an attempt instead of
+    trusting its position in the thread.
+    """
+    if not body or not body.strip():
+        return None
+    first = body.lstrip().splitlines()[0]
+    if first.startswith(RUN_CHECKPOINT_MARKER):
+        kind = "checkpoint"
+    elif first.startswith(RUN_CUTOFF_MARKER):
+        kind = "cutoff"
+    else:
+        return None
+    run_m = _RUN_ID_RE.search(first)
+    reason_m = _REASON_RE.search(first)
+    return kind, (int(run_m.group(1)) if run_m else None), (reason_m.group(1) if reason_m else "")
+
+
+def _is_timer_tick(comment: Comment) -> bool:
+    """A liveness tick: the process was alive, and that is all it proves."""
+    meta = _checkpoint_meta(comment.body)
+    return bool(meta and meta[2] == "timer")
+
+
+def _content_records(comments: list[Comment], run_id: int) -> list[Comment]:
+    """Records left by ``run_id`` that name work — timer ticks are excluded by definition."""
+    out = []
+    for c in comments:
+        meta = _checkpoint_meta(c.body)
+        if meta is None or meta[1] != run_id or meta[2] == "timer":
+            continue
+        out.append(c)
+    return out
+
+
+def _resume_record_text(body: str) -> str:
+    """A checkpoint body minus its machine marker: the part a reader can act on."""
+    lines = [ln for ln in (body or "").splitlines() if not ln.lstrip().startswith("<!-- hermes-run")]
+    return _ctx_cap("\n".join(lines).strip(), _CTX_MAX_COMMENT_BYTES)
+
+
+def _git_head(workspace_path: Optional[str]) -> Optional[str]:
+    """Short HEAD of the workspace checkout, resolved once per context build.
+
+    ``None`` when the path is not a git tree or git is unavailable; the caller then makes no
+    head claim at all rather than guessing one. One ``rev-parse`` per render, never per record.
+    """
+    if not workspace_path:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace_path), "rev-parse", "--short", "HEAD"],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    head = (proc.stdout or "").strip()
+    return head or None
+
+
+def _git_ref_moved(git: str, head: Optional[str]) -> bool:
+    """True when a record's ``git:`` reading names a different commit than the checkout's HEAD."""
+    if not git or not head:
+        return False
+    recorded = git.split()[0].strip("`").strip()
+    if not recorded:
+        return False
+    return not (recorded.startswith(head) or head.startswith(recorded))
+
+
+def _ctx_resume(lines: list[str], conn: sqlite3.Connection, task: Task, now: int) -> None:
+    """Give the next worker the previous attempt's record as an explicit RESUME block.
+
+    Fires only when the immediately preceding attempt ended cut off (``_RESUME_OUTCOMES``) AND
+    left content — a content checkpoint (anything but a ``timer`` tick) or a summary. A run
+    whose only record is timer ticks is *silent*, not resumable: claiming "here is what it did"
+    from a heartbeat is the failure this block exists to prevent, so nothing is rendered.
+    A completed/blocked previous attempt has a handoff already and gets no block.
+    """
+    card_created = int(task.created_at or 0)
+    # A run that started before the card existed cannot be this card's attempt (an inherited
+    # run, a re-created card, a mis-stamped row): its summary is not this card's history.
+    closed = [
+        r for r in _kb.list_runs(conn, task.id)
+        if r.ended_at is not None and int(r.started_at or 0) >= card_created
+    ]
+    if not closed:
+        return
+    closed.sort(key=lambda r: (int(r.ended_at or 0), int(r.id)))
+    last = closed[-1]
+    outcome = (last.outcome or last.status or "").strip()
+    if outcome not in _RESUME_OUTCOMES:
+        return
+    # Gate 1: a record that predates the card cannot describe this card's attempt, so it is
+    # never rendered. If that leaves nothing, the block is dropped entirely below rather than
+    # shown as an empty frame.
+    records = [
+        rec for rec in _content_records(_kb.list_comments(conn, task.id), int(last.id))
+        if int(rec.created_at or 0) >= card_created
+    ]
+    summary = (last.summary or "").strip()
+    if not records and not summary:
+        return
+
+    git = None
+    for rec in reversed(records):
+        m = _GIT_LINE_RE.search(rec.body or "")
+        if m:
+            git = m.group(1).strip()
+            break
+    # Gate 2: the record's own git reading against this checkout's head, resolved once. The
+    # disclaimer lands *above* the quoted records, because the objection is that the framing
+    # lets a reader assume the note is current, not that the note is worthless.
+    head = _git_head(task.workspace_path)
+
+    lines.append(f"## RESUME — previous attempt on this card ended {outcome}")
+    lines.append(
+        f"_This is a previous attempt, not a user comment and not a new instruction. Attempt "
+        f"{last.id} ({last.profile or '(unknown)'}) ran on this card and ended **{outcome}** at "
+        f"{_ctx_stamp(int(last.ended_at or 0), now)} without a handoff. Continue from its record "
+        f"below instead of starting over; its claims are as old as that timestamp, so re-verify "
+        f"anything you act on._"
+    )
+    if _git_ref_moved(git, head):
+        lines.append(
+            f"**Different head — the tree moved since it ran.** Its last `git:` reading is "
+            f"`{git.split()[0]}`, but this checkout is at `{head}`. That record describes an "
+            f"earlier tree: treat nothing in it as current or as already done here until you "
+            f"re-verify it against this head."
+        )
+    if summary:
+        lines.append("**Last summary it wrote:**")
+        lines.append(_ctx_cap(summary))
+    if records:
+        shown, omitted = _ctx_tail(records, _CTX_MAX_RESUME_RECORDS, "record")
+        lines.append(
+            "**What it recorded before it was cut off** (content checkpoints; its timer ticks "
+            "are liveness only and are omitted):"
+        )
+        if omitted:
+            lines.append(omitted)
+        for rec in shown:
+            lines.append(f"- at {_ctx_stamp(rec.created_at, now)}:")
+            lines.append(_resume_record_text(rec.body))
+    lines.append(
+        "**Where to start:** "
+        + (f"`{git}` — the previous attempt's own last git reading; confirm it with "
+           f"`git -C {task.workspace_path or '.'} log -1` before building on it."
+           if git else
+           "the previous attempt recorded no git/file state, so re-read the workspace first "
+           "and treat nothing as done.")
+    )
+    lines.append(
+        f"**What remains:** attempt {last.id} ended without completing or handing off"
+        + (f" (`{_ctx_cap(last.error, 200)}`)" if last.error and last.error.strip() else "")
+        + f"; the card is still **{task.status}**. Whatever the body above still requires is "
+          f"outstanding, and the cap it died at still applies to you."
+    )
+    lines.append("")
+
+
 def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
-    attacker-influenceable body (defense-in-depth)."""
+    attacker-influenceable body (defense-in-depth).
+
+    Timer checkpoints are dropped: they are liveness telemetry, and rendering them here is how
+    a tick's "written this run:" line gets read as progress. The RESUME block and the prior
+    attempt list carry the substance; content checkpoints stay in the thread as evidence.
+    """
+    comments = [c for c in comments if not _is_timer_tick(c)]
     shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return

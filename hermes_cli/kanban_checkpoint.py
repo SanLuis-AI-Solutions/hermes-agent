@@ -17,6 +17,7 @@ writes nothing.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from dataclasses import dataclass, field
 import subprocess
@@ -99,8 +100,8 @@ class RunCheckpoint:
             return {}
 
         def run(*args):
-            return subprocess.run(["git", "-C", str(ws), *args], capture_output=True, text=True,
-                                  timeout=8)
+            return subprocess.run(["git", "-C", str(ws), *args], check=False,
+                                  capture_output=True, text=True, timeout=8)
 
         try:
             head = run("rev-parse", "--short", "HEAD").stdout.strip()
@@ -259,7 +260,7 @@ class RunCheckpoint:
                         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                         "VALUES (?, ?, ?, ?, ?)",
                         (self.task_id, self.run_id, EVENT_KIND,
-                         '{"reason": "%s", "seq": %d}' % (reason, seq), int(time.time())))
+                         json.dumps({"reason": reason, "seq": seq}), int(time.time())))
                     conn.execute("COMMIT")
                     self._seq = seq
                     if reason == "timer":
@@ -298,33 +299,131 @@ def _interval() -> float:
     return value if value > 0 else CHECKPOINT_INTERVAL_S
 
 
+def _workspace_facts(conn, task_id: str) -> dict:
+    """What the workspace on disk still proves about an attempt that was killed: HEAD, subject,
+    changed-file count, newest path. Empty when the card has no workspace or it is not a repo.
+
+    This runs in the dispatcher, on the kill path — the one writer that survives a Windows
+    ``TerminateProcess``, which never reaches the worker's in-process SIGTERM hook.
+    """
+    row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    raw = (row[0] if row else None) or ""
+    if not raw:
+        return {}
+    root = Path(raw)
+    if not (root / ".git").exists():
+        return {}
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], check=False,
+                              capture_output=True, text=True, timeout=5)
+
+    try:
+        head = git("rev-parse", "--short", "HEAD").stdout.strip()
+        subject = git("log", "-1", "--format=%s").stdout.strip()
+        changed = [ln for ln in git("status", "--porcelain").stdout.splitlines() if ln.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if not head:
+        return {}
+    facts = {"path": str(root), "head": head, "subject": subject[:80],
+             "changed": len(changed)}
+    if changed:
+        facts["newest"] = changed[-1][3:].strip()[:120]
+    return facts
+
+
 def record_cutoff(conn, task_id: str, run_id: int, *, elapsed: int, limit: int,
                   sigkill: bool) -> Optional[int]:
-    """Dispatcher-side backstop, inside the caller's txn: when a capped run left no checkpoint,
-    write one line saying it was cut off. Called from ``enforce_max_runtime`` after ``_end_run``
-    (the run is already closed, so this is a plain INSERT and no claim CAS applies)."""
-    if checkpoint_count(conn, task_id, run_id) or _cutoff_count(conn, task_id, run_id):
+    """Dispatcher-side backstop, inside the caller's txn: when a capped run left no CONTENT
+    checkpoint, write one line carrying what the board and the workspace can still prove.
+
+    Called from ``enforce_max_runtime`` after ``_end_run`` (the run is already closed, so this
+    is a plain INSERT and no claim CAS applies).
+
+    A ``timer`` tick does not count as a record: it says "in flight" and nothing else. So a run
+    that only ever ticked still gets this line — that is exactly what a Windows cap kill leaves
+    (``TerminateProcess`` never reaches the in-process SIGTERM hook), and without a content line
+    the next attempt has nothing to resume from and starts at zero.
+    """
+    if _cutoff_count(conn, task_id, run_id) or content_checkpoint_count(conn, task_id, run_id):
         return None
+    ticks = timer_checkpoint_count(conn, task_id, run_id)
     how = "SIGTERM then SIGKILL" if sigkill else "SIGTERM"
     body = (f"<!-- hermes-run-cutoff v1 run={run_id} -->\n"
-            f"run {run_id} was cut off at its cap: elapsed {elapsed}s > limit {limit}s ({how}). "
-            f"The worker left no checkpoint on this card, so this record is the only evidence of "
-            f"the attempt. Suspicious by definition: a long run that writes nothing to its own "
-            f"card is a runtime defect, not a quiet zero.")
+            f"run {run_id} was cut off at its cap: elapsed {elapsed}s > limit {limit}s ({how}). ")
+    if ticks:
+        body += (f"The attempt left {ticks} timer checkpoint{'s' if ticks != 1 else ''} only — "
+                 f"liveness ticks that recorded no work — so this line is its only record of "
+                 f"contents. ")
+    else:
+        body += ("The worker left no checkpoint that records content, so this record is the only "
+                 "evidence of the attempt. ")
+    ws = _workspace_facts(conn, task_id)
+    if ws:
+        body += (f"workspace: {ws['path']} · git: {ws['head']} \"{ws['subject']}\" · "
+                 f"{ws['changed']} changed file(s)"
+                 + (f" · newest {ws['newest']}" if ws.get("newest") else "")
+                 + ". The next attempt starts from this state, not from an empty card.")
+    else:
+        body += ("workspace: no git state recorded — the next attempt must re-read the "
+                 "workspace and treat nothing as done.")
     cur = conn.execute(
         "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
         (task_id, AUTHOR, body, int(time.time())))
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)",
         (task_id, run_id, "run_cutoff",
-         '{"elapsed_seconds": %d, "limit_seconds": %d, "sigkill": %s}'
-         % (elapsed, limit, "true" if sigkill else "false"), int(time.time())))
+         json.dumps({"elapsed_seconds": elapsed, "limit_seconds": limit,
+                     "sigkill": bool(sigkill)}), int(time.time())))
     return int(cur.lastrowid or 0)
 
 
 def checkpoint_count(conn, task_id: str, run_id: int) -> int:
     """How many checkpoints this attempt left — the scorecard's 'did the record survive' probe."""
     return _kind_count(conn, task_id, run_id, EVENT_KIND)
+
+
+def _checkpoint_reasons(conn, task_id: str, run_id: int) -> list[Optional[str]]:
+    """The ``reason`` of every checkpoint event this attempt left, one entry per event.
+
+    ``None`` means the payload could not be read at all. That distinction matters: an
+    unreadable record is not a record a successor can resume from, but it also is not a timer
+    tick, so it must not be reported as liveness either.
+    """
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = ?",
+        (task_id, int(run_id), EVENT_KIND)).fetchall()
+    out: list[Optional[str]] = []
+    for row in rows:
+        try:
+            out.append(str((json.loads(row[0]) or {}).get("reason") or ""))
+        except (ValueError, TypeError, AttributeError):
+            out.append(None)
+    return out
+
+
+def timer_checkpoint_count(conn, task_id: str, run_id: int) -> int:
+    """Checkpoints that are liveness ticks and nothing else — "the process was alive at +10m"."""
+    return sum(1 for reason in _checkpoint_reasons(conn, task_id, run_id) if reason == "timer")
+
+
+def content_checkpoint_count(conn, task_id: str, run_id: int) -> int:
+    """Checkpoints that say something about the work — everything except ``timer`` ticks.
+
+    A tick at +10m proves the process was alive and nothing else, so it must never satisfy
+    "this attempt left a record". This is the count the resume path and the cutoff backstop
+    both key on.
+
+    A payload that cannot be read is not content either: no successor can resume from a record
+    this code cannot parse, so the backstop must still fire rather than defer to evidence that
+    does not exist. Corrupt rows are skipped, never raised on -- this runs inside the
+    dispatcher's kill txn, where an exception would abort the close of the run.
+    """
+    return sum(
+        1 for reason in _checkpoint_reasons(conn, task_id, run_id)
+        if reason is not None and reason != "timer"
+    )
 
 
 def _kind_count(conn, task_id: str, run_id: int, kind: str) -> int:
