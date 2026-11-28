@@ -2400,7 +2400,35 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
     return name
 
 
-def _update_lock_deferral() -> Optional[tuple[Optional[int], str]]:
+def _cmdline_is_kanban_worker(cmdline) -> bool:
+    """True when *cmdline* is a kanban worker run (``-m hermes_cli.kanban_worker_client``)."""
+    text = " ".join(str(part) for part in cmdline).replace("\\", "/").lower()
+    return "kanban_worker" in text
+
+
+def _pid_is_kanban_worker_process(pid: int) -> bool:
+    """True when *pid* runs a kanban worker: a run, not an install update. Unreadable -> False."""
+    try:
+        import psutil
+
+        cmdline = list(psutil.Process(pid).cmdline())
+    except Exception:  # health: allow BLE001 -- an unreadable cmdline keeps the update fence
+        return False
+    return _cmdline_is_kanban_worker(cmdline)
+
+
+def _board_knows_worker_pid(conn: sqlite3.Connection, pid: int) -> bool:
+    """True when a running task on this board records *pid* as its worker (spawn-time witness)."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM tasks WHERE worker_pid = ? AND status = 'running' LIMIT 1", (pid,)
+        ).fetchone()
+    except sqlite3.Error:  # health: allow BLE001 -- a probe must not wedge the tick
+        return False
+    return row is not None
+
+
+def _update_lock_deferral(conn: sqlite3.Connection) -> Optional[tuple[Optional[int], str]]:
     """The install update fencing this tick — ``(marker owner pid, reason)`` — or ``None``.
 
     Asked ONCE per dispatch tick, never per card, and with the same two predicates
@@ -2434,6 +2462,17 @@ def _update_lock_deferral() -> Optional[tuple[Optional[int], str]]:
         return None
     if holder is None and not locked:
         return None
+    if holder is not None and holder.pid:
+        # A worker run takes this SAME marker for the life of the run. That fences UPDATES
+        # and must never fence DISPATCH: an updater takes the marker (``UpdateLock``) before
+        # the checkout and is refused while a live marker exists, so a marker naming a run
+        # cannot coexist with an unrelated updater's checkout hold.
+        worker_pid = holder.pid
+        if _pid_is_kanban_worker_process(worker_pid) or _board_knows_worker_pid(conn, worker_pid):
+            _kb._log.debug(
+                "kanban dispatch: update marker belongs to worker run pid %s; "
+                "a run fences updates, not dispatch", worker_pid)
+            return None
     owner = holder.pid if holder is not None and holder.pid else None
     if holder is not None:
         reason = "install update in progress"
@@ -2495,18 +2534,21 @@ def _dispatch_once_locked(
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
-    # The install update is a whole-host fence, so it is asked ONCE here — before the
-    # reclaim phase and before any lane is walked. Spawning a worker into the window
-    # only buys a 183s death at the owner heartbeat ("Gateway draining: update_paused"),
-    # and reclaim bookkeeping run inside the window would have nothing to free: nothing
-    # is spawning. Deferred cards keep their status and their retry budget untouched.
-    deferral = _update_lock_deferral()
-    if deferral is not None:
-        return _defer_update_locked_tick(conn, result, deferral)
+    # Reclaim/reaping run BEFORE the install-update fence, on purpose: a fence that returns
+    # early also disables ``enforce_max_runtime``, which is how a 30-minute cap became 112
+    # minutes while the queue was deferred. Enforcement must never sit behind a lock.
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # The install update is a whole-host fence, so it is asked ONCE here — before any lane
+    # is walked. Spawning a worker into the window only buys a 183s death at the owner
+    # heartbeat ("Gateway draining: update_paused"). Deferred cards keep their status and
+    # their retry budget untouched. A marker held by a worker RUN is not this fence
+    # (``_update_lock_deferral``): it fences updates, never dispatch.
+    deferral = _update_lock_deferral(conn)
+    if deferral is not None:
+        return _defer_update_locked_tick(conn, result, deferral)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
