@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "commit": "ae2a81ccc00e9b7c06301523e5bb09608397149c",
+  "commitDate": 1794857325,
+  "branch": null,
+  "builtAt": "2026-11-18T00:22:02.956887+00:00",
+  "dirty": true,
+  "source": "git",
+  "distribution": null,
+  "updateMechanism": "self",
+  "baseVersion": "0.23.2",
+  "displayVersion": "0.23.2",
+  "distance": 0,
+  "payload": "bootstrap",
+  "tag": null
+}

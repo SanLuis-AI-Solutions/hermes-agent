@@ -1841,6 +1841,10 @@ DEFAULT_CONFIG = {
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,
+        # Seats that are one capability in two places, e.g. [["claudebot", "lunabot"]]. A card
+        # whose seat is at the per-profile cap is handed to the free partner in the same tick,
+        # and a card that fails once takes its next attempt on the partner. Empty = no handover.
+        "interchangeable_assignees": [],
         # Seconds between dispatcher ticks. Lower = snappier pickup; higher = less SQL pressure.
         "dispatch_interval_seconds": 60,
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,

@@ -1426,7 +1426,7 @@ def _record_task_failure(
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id "
+            "SELECT consecutive_failures, status, max_retries, current_run_id, assignee "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
@@ -1461,6 +1461,22 @@ def _record_task_failure(
                     "last_failure_error = ? WHERE id = ?",
                     (failures, error, task_id),
                 )
+            # Interchangeable seats are one capability in two places, so a card that
+            # failed on one seat takes its next attempt on the partner instead of on the
+            # seat that just died. First failure only: with the usual limit of 2 each seat
+            # gets exactly one attempt, and a pair that both fail blocks the card rather
+            # than ping-ponging it forever.
+            if not infrastructure and failures == 1:
+                current_assignee = _kb._row_get(row, "assignee")
+                partner = _seat_partner(current_assignee, _interchange_pairs())
+                if partner is not None:
+                    conn.execute(
+                        "UPDATE tasks SET assignee = ? WHERE id = ?", (partner, task_id),
+                    )
+                    _kb._append_event(conn, task_id, "seat_failed_over", {
+                        "from": current_assignee, "to": partner,
+                        "failures": failures, "trigger_outcome": outcome,
+                    })
             # Timeout/crash path's caller already emitted its own event.
             if end_run:
                 detail = {"failures": failures, "retry_status": retry_status}
@@ -1908,6 +1924,44 @@ def review_dispatch_enabled() -> bool:
         return True
 
 
+def _interchange_pairs() -> list[list[str]]:
+    """Seats that may take each other's work, from ``kanban.interchangeable_assignees``.
+
+    A pair ``[a, b]`` is symmetric and means the two profiles are interchangeable: when one
+    holds a card and is at its per-profile cap, the other takes it, and when a card fails on
+    one the other gets the next attempt. Malformed entries are ignored rather than raised —
+    a bad line in config must never stop the board from dispatching.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("interchangeable_assignees")
+    except Exception:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    pairs: list[list[str]] = []
+    for entry in raw:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            continue
+        seats = [str(s).strip() for s in entry if str(s).strip()]
+        if len(seats) == 2 and seats[0].lower() != seats[1].lower():
+            pairs.append(seats)
+    return pairs
+
+
+def _seat_partner(assignee: Optional[str], pairs) -> Optional[str]:
+    """The other seat of ``assignee``'s interchangeable pair, or None."""
+    if not assignee:
+        return None
+    key = assignee.strip().lower()
+    for a, b in pairs or []:
+        if a.lower() == key:
+            return b
+        if b.lower() == key:
+            return a
+    return None
+
+
 # Memory-aware dispatch guard: an uncapped board once OOM'd a 1 GiB host. Two
 # safeguards — a memory-DERIVED default cap when none is configured
 # (``resolve_max_in_progress``) and a live memory-PRESSURE guard inside the
@@ -2142,6 +2196,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    interchange: Optional[list] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2174,8 +2229,31 @@ def _dispatch_lane_task(
     if per_profile_cap is not None:
         current = per_profile_running.get(assignee, 0)
         if current >= per_profile_cap:
-            result.skipped_per_profile_capped.append((task_id, assignee, current))
-            return False
+            # Interchangeable seats: the pair is one capability in two places, so a card
+            # queued for a busy seat moves to the free one instead of waiting a tick. The
+            # reassignment is written to the card BEFORE the claim, because claim_task
+            # matches on expect_assignee — a silent local rebind would fail the CAS and
+            # drop the card with no evidence of why.
+            partner = _seat_partner(assignee, interchange)
+            partner_free = (
+                partner is not None
+                and per_profile_running.get(partner, 0) < per_profile_cap
+                and (profile_exists is None or profile_exists(partner))
+            )
+            if not partner_free:
+                result.skipped_per_profile_capped.append((task_id, assignee, current))
+                return False
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    conn.execute(
+                        "UPDATE tasks SET assignee = ? WHERE id = ? AND status IN ('ready','review')",
+                        (partner, task_id),
+                    )
+                    _kb._append_event(conn, task_id, "seat_substituted", {
+                        "from": assignee, "to": partner, "lane": lane,
+                        "reason": f"{assignee} at per-profile cap ({current})",
+                    })
+            assignee = partner
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
@@ -2359,6 +2437,7 @@ def _any_spawnable_review(
     *,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    interchange: Optional[list] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -2379,7 +2458,14 @@ def _any_spawnable_review(
         if profile_exists is not None and not profile_exists(assignee):
             continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
-            continue
+            # A capped seat does not refuse the card when its interchangeable partner is
+            # free: _dispatch_lane_task hands it over this tick, so the reservation must
+            # see it as spawnable or the ready lane can starve reviews indefinitely.
+            partner = _seat_partner(assignee, interchange)
+            if partner is None or running.get(partner, 0) >= per_profile_cap:
+                continue
+            if profile_exists is not None and not profile_exists(partner):
+                continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
     return False
@@ -2542,15 +2628,18 @@ def _dispatch_once_locked(
     # backlog. When spawnable review work exists and there is any budget, hold
     # one slot back.
     ready_budget = spawn_budget
+    interchange = _interchange_pairs()
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        interchange=interchange,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        interchange=interchange,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
