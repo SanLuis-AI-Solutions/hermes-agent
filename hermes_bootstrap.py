@@ -583,12 +583,72 @@ from hermes_cli._early_recovery import recover_if_needed
 
 from hermes_cli._parser import command_argv
 
+def _publish_worker_liveness(root):
+    """Publish this worker's liveness file before the marker can be released.
+
+    ``prepare_launch`` below releases the update marker in its tail, and the relaunched child
+    only publishes liveness when it reaches ``main()``. In between the process would hold
+    neither the marker nor a file, and an updater could start replacing the tree it is about
+    to import. Returns the published path, or None when nothing was published — not a worker
+    run, or a write that failed. A failure is reported, never swallowed: a worker that could
+    not publish must not look like one that did.
+    """
+    task = os.environ.get("HERMES_KANBAN_TASK")
+    if not task:
+        return None
+    try:
+        from hermes_cli import worker_liveness
+
+        path = worker_liveness.publish_before_launch(root)
+    except Exception as exc:  # health: allow BLE001 -- reported below, never swallowed
+        print(
+            f"hermes: worker liveness could not be published for pid {os.getpid()} "
+            f"(task {task}): {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if path is None:
+        print(
+            f"WORKER LIVENESS NOT PUBLISHED for pid {os.getpid()} (task {task}): nothing would "
+            "show an updater that this run is live",
+            file=sys.stderr,
+        )
+    return path
+
+
+def _refuse_launch(root, task: str, why: str) -> None:
+    """Refuse without disappearing: name the reason, then leave it on disk.
+
+    The dispatcher treats a non-zero exit as a crash, so the reason is printed on a line that
+    starts with a fixed marker and written beside the liveness records as well.
+    """
+    print(f"WORKER LAUNCH REFUSED (task {task}): {why}", file=sys.stderr)
+    try:
+        from hermes_cli import worker_liveness
+
+        worker_liveness.record_launch_refusal(root, task=task, reason=why)
+    except Exception as exc:  # health: allow BLE001 -- the refusal must outrank the bookkeeping
+        print(f"hermes: could not record launch refusal: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
 if not _pm_repair:
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
     try:
+        _published = _publish_worker_liveness(_root)
+        if _published is None and os.environ.get("HERMES_KANBAN_TASK"):
+            # prepare_launch releases the update marker and this run published nothing, so it
+            # would be live and invisible to the updater. Refuse the launch instead of opening
+            # the window this publish exists to close.
+            _refuse_launch(
+                _root,
+                os.environ["HERMES_KANBAN_TASK"],
+                "worker liveness could not be published, so this run would be invisible to "
+                "the updater that replaces this tree",
+            )
         _launch_python = prepare_launch(_root, sys.argv[1:])
         if _launch_python is not None:
             _main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)

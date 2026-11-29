@@ -194,10 +194,18 @@ def main():
     # The dead-worker sweep books this process's exit from the trailer in its log (it never
     # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+    # This process is the attempt's pid end to end (the owner runs the turn; this client waits for
+    # the receipt), so its liveness file is what keeps an install off the tree while the run is
+    # live — the update admission gate reads it. Published BEFORE _submit scrubs the
+    # HERMES_KANBAN_* task identity out of the environment, so the file can name the task.
+    from hermes_cli import worker_liveness
+    liveness = worker_liveness.start()
     rc = 1
     try:
         rc = _submit()
     finally:
+        # Success, failure or exception: a finished run never fences the next update.
+        worker_liveness.clear(liveness)
         print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
     return rc
 
