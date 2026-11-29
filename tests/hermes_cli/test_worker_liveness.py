@@ -227,8 +227,14 @@ def test_a_schema2_record_published_without_a_creation_time_still_refuses(tmp_pa
     assert path.exists(), "a live run must never become invisible because its probe failed"
 
 
-def test_an_unprovable_record_older_than_any_run_is_dropped(tmp_path, monkeypatch, caplog):
-    """A run cannot outlive its cap: age is the *only* thing that makes unprovable stale."""
+def test_an_unprovable_record_is_never_dropped_on_age_alone(tmp_path, monkeypatch, caplog):
+    """Age cannot settle identity.
+
+    A record is written once at run start, caps are optional and configured caps run to four
+    hours, so an old record can still belong to a live run. Dropping it on age reopens the
+    hole this module exists to close, just later. Past the bound it keeps refusing and tells
+    the operator how to clear it by hand.
+    """
     root = _checkout(tmp_path, monkeypatch)
     from hermes_cli.update_lock import process_create_time
 
@@ -254,12 +260,16 @@ def test_an_unprovable_record_older_than_any_run_is_dropped(tmp_path, monkeypatc
     seven_hours = time.time() - 7 * 60 * 60
     os.utime(path, (seven_hours, seven_hours))
     with caplog.at_level("WARNING", logger=worker_liveness.logger.name):
-        assert evaluate_update_admission(root) is None, (
-            "an unprovable record older than any possible run must not fence forever"
-        )
-    assert not path.exists(), "the aged record is stale and must be dropped"
+        refusal = evaluate_update_admission(root)
+    assert refusal is not None, (
+        "age alone must never admit an update under a process that is still alive"
+    )
+    assert path.exists(), "the record is only cleared by a human, never by the updater"
+    assert str(path) in refusal.message, (
+        "past the bound the refusal must name the record to delete"
+    )
     assert any(str(os.getpid()) in record.getMessage() for record in caplog.records), (
-        "dropping an aged unprovable record must say so, naming the pid"
+        "an aged unprovable record must say so, naming the pid"
     )
 
 
@@ -321,16 +331,34 @@ def test_a_record_that_cannot_be_read_refuses_the_update_and_is_kept(tmp_path, m
     assert path.exists(), "an unreadable record may be a live run's only evidence; keep it"
 
 
-def test_a_record_that_cannot_be_read_older_than_any_run_is_dropped(tmp_path, monkeypatch):
-    """The same aged bound applies, so an unreadable file cannot fence an update forever."""
+def test_a_record_that_cannot_be_read_is_kept_even_when_it_is_old(tmp_path, monkeypatch):
+    """Same rule for unreadable records: old is a signal, never a verdict."""
     root = _checkout(tmp_path, monkeypatch)
     path = worker_liveness.liveness_path(os.getpid(), install_root=root)
     path.write_text("{still not json", encoding="utf-8")
     old = time.time() - (worker_liveness.UNPROVABLE_MAX_AGE_SECONDS + 3600)
     os.utime(path, (old, old))
 
-    assert evaluate_update_admission(root) is None
-    assert not path.exists()
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None, "an old unreadable record must still refuse the update"
+    assert path.exists(), "only a human clears an unreadable record"
+    assert str(path) in refusal.message, "the refusal must name the file to delete"
+
+
+def test_a_refused_launch_leaves_a_reason_on_disk(tmp_path, monkeypatch):
+    """A refusal that only exits non-zero looks exactly like a crash on the board."""
+    root = _checkout(tmp_path, monkeypatch)
+
+    path = worker_liveness.record_launch_refusal(
+        root, task="t_refused", reason="liveness could not be published"
+    )
+
+    assert path is not None and path.exists()
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["task"] == "t_refused"
+    assert "could not be published" in payload["reason"]
+    assert payload["pid"] == os.getpid()
 
 
 def test_a_directory_that_cannot_be_listed_raises_instead_of_reporting_no_workers(

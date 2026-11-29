@@ -609,11 +609,27 @@ def _publish_worker_liveness(root):
         return None
     if path is None:
         print(
-            f"hermes: worker liveness could not be published for pid {os.getpid()} "
-            f"(task {task}): nothing would show an updater that this run is live",
+            f"WORKER LIVENESS NOT PUBLISHED for pid {os.getpid()} (task {task}): nothing would "
+            "show an updater that this run is live",
             file=sys.stderr,
         )
     return path
+
+
+def _refuse_launch(root, task: str, why: str) -> None:
+    """Refuse without disappearing: name the reason, then leave it on disk.
+
+    The dispatcher treats a non-zero exit as a crash, so the reason is printed on a line that
+    starts with a fixed marker and written beside the liveness records as well.
+    """
+    print(f"WORKER LAUNCH REFUSED (task {task}): {why}", file=sys.stderr)
+    try:
+        from hermes_cli import worker_liveness
+
+        worker_liveness.record_launch_refusal(root, task=task, reason=why)
+    except Exception as exc:  # health: allow BLE001 -- the refusal must outrank the bookkeeping
+        print(f"hermes: could not record launch refusal: {exc}", file=sys.stderr)
+    raise SystemExit(1)
 
 
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
@@ -627,7 +643,12 @@ if not _pm_repair:
             # prepare_launch releases the update marker and this run published nothing, so it
             # would be live and invisible to the updater. Refuse the launch instead of opening
             # the window this publish exists to close.
-            raise SystemExit(1)
+            _refuse_launch(
+                _root,
+                os.environ["HERMES_KANBAN_TASK"],
+                "worker liveness could not be published, so this run would be invisible to "
+                "the updater that replaces this tree",
+            )
         _launch_python = prepare_launch(_root, sys.argv[1:])
         if _launch_python is not None:
             _main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)

@@ -17,8 +17,8 @@ Liveness judges *identity*, never a bare pid, and it has three outcomes — not 
   denies ``PROCESS_QUERY_LIMITED_INFORMATION`` for elevated and other-user
   processes). The process exists and nothing shows it is a different incarnation,
   so the update refuses and the record is *kept*: it is the only evidence that run
-  exists, and deleting it is what would turn the gate into a hole. Only a record
-  older than any run could be (``UNPROVABLE_MAX_AGE_SECONDS``) is dropped.
+  exists, and deleting it is what would turn the gate into a hole. An old record is
+  still kept — see ``UNPROVABLE_MAX_AGE_SECONDS``.
 
 Writes are atomic (tmp sibling + ``os.replace``) so a reader never sees a
 half-written file and mistakes a live run for a stale one.
@@ -37,10 +37,13 @@ LIVENESS_PREFIX = "hermes-worker-live-"
 LIVENESS_SUFFIX = ".json"
 SCHEMA = 2
 
-# An UNPROVABLE record is kept and refuses the update. A worker run cannot outlive its
-# runtime cap (1500 s today), so a record that has stayed unprovable for six hours is older
-# than any run that could own it: it is dropped as stale (with a warning naming the pid) so
-# a permanently unreadable pid cannot fence updates forever.
+# Age is a signal, never a verdict. This constant does not decide that an old UNPROVABLE or
+# unreadable record is stale — it decides when the refusal starts telling the operator how to
+# clear it by hand. Age cannot settle the question: the record is written once at run start,
+# runtime caps are optional (uncapped cards exist on this board) and configured caps run to
+# four hours, so an old record can still belong to a live run. Dropping it on age would be the
+# same fail-open this module exists to remove, just slower. Deleting the file below is the
+# deliberate escape hatch, and it is always a human's choice, never the updater's.
 UNPROVABLE_MAX_AGE_SECONDS = 6 * 60 * 60
 
 # Distinguishes "the file is gone" from "the file is there and I could not read it". Collapsing
@@ -163,6 +166,35 @@ def start(
         return None
 
 
+REFUSED_PREFIX = "hermes-worker-refused-"
+
+
+def record_launch_refusal(
+    install_root: Path | str | None = None, *, task: str, reason: str
+) -> Optional[Path]:
+    """Leave a durable note that a launch was refused, beside the records it protects.
+
+    A refused launch exits with a non-zero status, which on the board is indistinguishable
+    from a crash. The reason is written here so it can be read from the same place the check
+    that refused is read from, instead of being lost in a per-task log.
+    """
+    try:
+        directory = liveness_dir(install_root=install_root)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{REFUSED_PREFIX}{os.getpid()}.json"
+        tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+        tmp.write_text(
+            json.dumps(
+                {"pid": os.getpid(), "task": task, "reason": reason, "at": time.time()}
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+        return path
+    except Exception:  # health: allow BLE001 -- recording a refusal must not mask the refusal
+        return None
+
+
 def publish_before_launch(install_root: Path | str | None = None) -> Optional[Path]:
     """Publish this process's file before a launch whose tail releases the update marker.
 
@@ -235,14 +267,14 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
         if record is _UNREADABLE:
             age = _age_seconds(path)
             if age is not None and age > UNPROVABLE_MAX_AGE_SECONDS:
+                # Same reasoning as the unprovable-identity case: an old unreadable record may
+                # belong to a run that is still going, so it is kept and refuses.
                 logger.warning(
-                    "Dropping unreadable worker liveness record %s: older than any run could "
-                    "be (%.1f hours)",
+                    "Unreadable worker liveness record %s is %.1f hours old. Keeping it and "
+                    "refusing the update: age alone cannot prove the process behind it is gone",
                     path.name,
                     age / 3600.0,
                 )
-                _unlink(path)
-                continue
             logger.warning(
                 "Worker liveness record %s exists but cannot be read; treating it as unproven "
                 "rather than stale, because it may be a live run's only evidence",
@@ -254,6 +286,7 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
                     "task": None,
                     "identity_verified": False,
                     "unreadable": True,
+                    "aged": age is not None and age > UNPROVABLE_MAX_AGE_SECONDS,
                     "path": str(path),
                 }
             )
@@ -273,15 +306,19 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
         if verdict is None:
             age = _age_seconds(path)
             if age is not None and age > UNPROVABLE_MAX_AGE_SECONDS:
+                # Age cannot settle this: the record is written once at run start, caps are
+                # optional (uncapped tasks exist) and configured caps run to four hours, so an
+                # old record can still be a live worker. Keep it and refuse; the operator
+                # clears it deliberately if it is a recycled pid.
                 logger.warning(
-                    "Dropping worker liveness record %s: pid %s is alive but its identity has "
-                    "been unprovable for %.1f hours, longer than any run can last",
+                    "Worker liveness record %s: pid %s is alive but its identity has been "
+                    "unprovable for %.1f hours. Keeping it and refusing the update: age alone "
+                    "cannot prove that process is gone",
                     path.name,
                     pid,
                     age / 3600.0,
                 )
-                _unlink(path)
-                continue
+                record["aged_unprovable"] = True
         record["identity_verified"] = verdict is True
         record["path"] = str(path)
         found.append(record)
@@ -320,7 +357,7 @@ def refusal_message(records: list[dict]) -> str:
         )
     if unproven:
         holders = "\n".join(f"  {_describe(record)}" for record in unproven)
-        parts.append(
+        message = (
             "✗ An update cannot run: a Kanban worker is alive against this checkout but its "
             "identity could not be verified:\n"
             f"{holders}\n"
@@ -329,4 +366,21 @@ def refusal_message(records: list[dict]) -> str:
             "other-user processes). Installing would replace the tree under a live worker.\n"
             "  Update from an account that can read that process, or wait until it exits."
         )
+        aged = [
+            record
+            for record in unproven
+            if record.get("aged") or record.get("aged_unprovable")
+        ]
+        if aged:
+            # Never resolved automatically: the updater does not get to decide that an old and
+            # unprovable record is stale, because that is the hole this module exists to close.
+            paths = "\n".join(f"  {record.get('path')}" for record in aged)
+            message += (
+                "\n  The record(s) below are more than six hours old, which does not settle "
+                "anything: runs can be uncapped or last four hours, and the record is written "
+                "once at run start. If you can confirm no worker is running against this "
+                "checkout, delete the record(s) and update again:\n"
+                f"{paths}"
+            )
+        parts.append(message)
     return "\n".join(parts)
