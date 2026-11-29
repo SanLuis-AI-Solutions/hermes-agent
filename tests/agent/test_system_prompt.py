@@ -1017,3 +1017,20 @@ class TestSessionReadsThroughTheStorageInterface:
             assert agent._session_db.method_calls == []
         finally:
             handle.close()
+
+
+def test_kanban_guidance_names_fork_remote_and_tooling_hook_fallback(monkeypatch):
+    """A dispatched worker is told which remote is ours and when a hook failure is not
+    its code — both cost a whole card when they are left implicit."""
+    from agent.prompt_builder import KANBAN_GUIDANCE
+    from agent.system_prompt import _tool_guidance_block
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    agent = _make_agent(valid_tool_names={"kanban_show"})
+    delattr(agent, "_kanban_worker_guidance")
+
+    guidance = _tool_guidance_block(agent)
+
+    assert guidance == KANBAN_GUIDANCE
+    assert "git push fork" in guidance
+    assert "git commit --no-verify" in guidance
