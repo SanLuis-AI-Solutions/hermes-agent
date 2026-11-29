@@ -227,8 +227,8 @@ def test_a_schema2_record_published_without_a_creation_time_still_refuses(tmp_pa
     assert path.exists(), "a live run must never become invisible because its probe failed"
 
 
-def test_an_unprovable_record_older_than_any_run_is_dropped(tmp_path, monkeypatch):
-    """A run cannot outlive its cap: six-hour-old unprovable evidence is stale."""
+def test_an_unprovable_record_older_than_any_run_is_dropped(tmp_path, monkeypatch, caplog):
+    """A run cannot outlive its cap: age is the *only* thing that makes unprovable stale."""
     root = _checkout(tmp_path, monkeypatch)
     from hermes_cli.update_lock import process_create_time
 
@@ -242,14 +242,25 @@ def test_an_unprovable_record_older_than_any_run_is_dropped(tmp_path, monkeypatc
         }),
         encoding="utf-8",
     )
-    stale = time.time() - 7 * 60 * 60
-    os.utime(path, (stale, stale))
     monkeypatch.setattr(worker_liveness, "_create_time", lambda pid: None)
 
-    assert evaluate_update_admission(root) is None, (
-        "an unprovable record older than any possible run must not fence forever"
+    five_hours = time.time() - 5 * 60 * 60
+    os.utime(path, (five_hours, five_hours))
+    assert evaluate_update_admission(root) is not None, (
+        "five hours is inside the bound: an unprovable record must still refuse"
     )
+    assert path.exists(), "a refused unprovable record keeps its file"
+
+    seven_hours = time.time() - 7 * 60 * 60
+    os.utime(path, (seven_hours, seven_hours))
+    with caplog.at_level("WARNING", logger=worker_liveness.logger.name):
+        assert evaluate_update_admission(root) is None, (
+            "an unprovable record older than any possible run must not fence forever"
+        )
     assert not path.exists(), "the aged record is stale and must be dropped"
+    assert any(str(os.getpid()) in record.getMessage() for record in caplog.records), (
+        "dropping an aged unprovable record must say so, naming the pid"
+    )
 
 
 def _bootstrap_function(name: str):
