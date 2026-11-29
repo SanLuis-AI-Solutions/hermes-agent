@@ -146,6 +146,26 @@ def test_the_second_failure_blocks_instead_of_bouncing_back(home_with_profiles, 
     assert len(swaps) == 1
 
 
+def test_a_blocked_card_never_changes_hands(home_with_profiles, monkeypatch):
+    """A row already out of the queue must not have its assignee rewritten."""
+    kb = home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _pair(monkeypatch, "alpha", "beta")
+
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        card = kb.create_task(conn, title="already parked", assignee="alpha")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (card,))
+        kbd._record_task_failure(conn, card, "noise", outcome="crashed", failure_limit=2)
+        row = conn.execute("SELECT assignee, status FROM tasks WHERE id = ?", (card,)).fetchone()
+        swaps = _events(kb, conn, card, "seat_failed_over")
+
+    assert row["assignee"] == "alpha", "a blocked card must keep its seat"
+    assert swaps == [], "no handover event may claim a move that did not happen"
+
+
 def test_the_pair_is_read_from_config_and_malformed_entries_are_ignored(monkeypatch):
     from hermes_cli import kanban_db_dispatch as kbd
     import hermes_cli.config as hcfg

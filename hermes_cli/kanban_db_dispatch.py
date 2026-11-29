@@ -1470,13 +1470,20 @@ def _record_task_failure(
                 current_assignee = _kb._row_get(row, "assignee")
                 partner = _seat_partner(current_assignee, _interchange_pairs())
                 if partner is not None:
-                    conn.execute(
-                        "UPDATE tasks SET assignee = ? WHERE id = ?", (partner, task_id),
+                    # Only a card that is actually going back into the queue may change
+                    # hands. A row that is already blocked (or done) must not have its
+                    # assignee rewritten, and no event may claim a handover that the
+                    # UPDATE did not perform.
+                    moved = conn.execute(
+                        "UPDATE tasks SET assignee = ? WHERE id = ? "
+                        "AND status IN ('ready', 'review')",
+                        (partner, task_id),
                     )
-                    _kb._append_event(conn, task_id, "seat_failed_over", {
-                        "from": current_assignee, "to": partner,
-                        "failures": failures, "trigger_outcome": outcome,
-                    })
+                    if moved.rowcount == 1:
+                        _kb._append_event(conn, task_id, "seat_failed_over", {
+                            "from": current_assignee, "to": partner,
+                            "failures": failures, "trigger_outcome": outcome,
+                        })
             # Timeout/crash path's caller already emitted its own event.
             if end_run:
                 detail = {"failures": failures, "retry_status": retry_status}
