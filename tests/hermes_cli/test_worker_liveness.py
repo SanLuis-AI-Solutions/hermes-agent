@@ -381,3 +381,59 @@ def test_a_directory_that_cannot_be_listed_raises_instead_of_reporting_no_worker
 
     with pytest.raises(worker_liveness.LivenessUnreadable):
         worker_liveness.read_live(root)
+
+
+def test_an_ambiguous_probe_is_never_reported_as_dead():
+    """The gate must only say 'dead' when the OS says so.
+
+    The shared probe answers False for an OpenProcess failure that is not access-denied and
+    for a failed wait, both of which happen to a live process under handle or memory pressure.
+    """
+    assert worker_liveness._pid_state(os.getpid()) == "live"
+    assert worker_liveness._pid_alive(os.getpid()) is True
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    pid = proc.pid
+    proc.wait(timeout=30)
+    deadline = time.time() + 15
+    while time.time() < deadline and worker_liveness._pid_state(pid) != "dead":
+        time.sleep(0.2)
+    assert worker_liveness._pid_state(pid) == "dead", (
+        "a process that has exited and been reaped must read as dead"
+    )
+
+
+def test_refusals_are_visible_to_the_updater_and_pruned(tmp_path, monkeypatch):
+    root = _checkout(tmp_path, monkeypatch)
+    fresh = worker_liveness.record_launch_refusal(
+        root, task="t_never_started", reason="liveness could not be published"
+    )
+    assert fresh is not None
+
+    listed = worker_liveness.recent_launch_refusals(root)
+    assert [record["task"] for record in listed] == ["t_never_started"]
+
+    stale = worker_liveness.liveness_dir(install_root=root) / "hermes-worker-refused-1234.json"
+    stale.write_text(json.dumps({"pid": 1234, "task": "t_ancient", "reason": "x"}), encoding="utf-8")
+    dead_age = time.time() - (worker_liveness.REFUSED_MAX_AGE_DAYS + 1) * 24 * 60 * 60
+    os.utime(stale, (dead_age, dead_age))
+
+    listed = worker_liveness.recent_launch_refusals(root)
+
+    assert [record["task"] for record in listed] == ["t_never_started"]
+    assert not stale.exists(), "refusal files are pruned rather than accumulating forever"
+
+
+def test_a_refused_launch_is_named_in_the_update_refusal(tmp_path, monkeypatch):
+    """A worker that never started must not look like an idle card at update time."""
+    root = _checkout(tmp_path, monkeypatch)
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    worker_liveness.start(install_root=root, task_id="t_live")
+    assert path.exists()
+    worker_liveness.record_launch_refusal(root, task="t_never_started", reason="no liveness")
+
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None
+    assert "t_never_started" in refusal.message
+    assert "no liveness" in refusal.message

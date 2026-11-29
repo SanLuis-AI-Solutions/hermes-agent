@@ -8,6 +8,7 @@ use <command>" instead of a silent non-update), and exits 2 on CLI surfaces.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -98,7 +99,19 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
 
         live_workers = worker_liveness.read_live(project_root)
         if live_workers:
-            return UpdateRefusal("worker-live", worker_liveness.refusal_message(live_workers), "")
+            message = worker_liveness.refusal_message(live_workers)
+            refused = worker_liveness.recent_launch_refusals(project_root)
+            if refused:
+                listed = "\n".join(
+                    f"  {record.get('task') or 'unknown task'}: {record.get('reason')} "
+                    f"({record.get('at') and time.strftime('%Y-%m-%d %H:%M', time.localtime(record['at'])) or 'time unknown'})"
+                    for record in refused
+                )
+                message += (
+                    "\n  Worker launches were also refused in the last 24 hours, so a card may "
+                    f"look idle because it never started:\n{listed}"
+                )
+            return UpdateRefusal("worker-live", message, "")
     except Exception as exc:
         # Fail closed: if the check cannot run, nothing shows that no worker is using this
         # tree, so admitting the update would replace files under a live run.

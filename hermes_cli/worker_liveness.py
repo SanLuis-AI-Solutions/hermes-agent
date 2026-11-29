@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -73,10 +74,63 @@ def liveness_path(pid: int, *, install_root: Path | str | None = None) -> Path:
     return liveness_dir(install_root=install_root) / f"{LIVENESS_PREFIX}{int(pid)}{LIVENESS_SUFFIX}"
 
 
-def _pid_alive(pid: int) -> bool:
-    from hermes_cli.update_lock import _pid_alive as alive
+def _pid_state(pid: int) -> str:
+    """``"dead"``, ``"live"`` or ``"unknown"`` — and unknown is never reported as dead.
 
-    return bool(alive(pid))
+    The shared probe answers a boolean and returns False when ``OpenProcess`` fails for a reason
+    other than access-denied (a handle shortage or memory pressure), or when
+    ``WaitForSingleObject`` fails outright. For a recovery helper that is a harmless delay; for
+    a gate deciding whether a worker is running it is the fail-open this module exists to
+    close. So this copy says ``"dead"`` only on positive proof — the OS reports no such process,
+    or the process object is signalled (exited) — and ``"unknown"`` for anything ambiguous.
+    """
+    if pid <= 0:
+        return "dead"
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            synchronize = 0x00100000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.OpenProcess(synchronize, False, pid)
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == 87:  # ERROR_INVALID_PARAMETER -- no such process
+                    return "dead"
+                if err == 5:  # ERROR_ACCESS_DENIED -- it exists, that is all we know
+                    return "live"
+                return "unknown"
+            try:
+                waited = kernel32.WaitForSingleObject(handle, 0)
+            finally:
+                kernel32.CloseHandle(handle)
+            if waited == 258:  # WAIT_TIMEOUT -- still running
+                return "live"
+            if waited == 0:  # WAIT_OBJECT_0 -- exited
+                return "dead"
+            return "unknown"  # WAIT_FAILED and friends
+        except Exception:  # health: allow BLE001 -- probing must never raise into the gate
+            return "unknown"
+    try:
+        os.kill(pid, 0)  # windows-footgun: ok -- Windows returns above
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        return "live"
+    except OSError:
+        return "unknown"
+    return "live"
+
+
+def _pid_alive(pid: int) -> bool:
+    """True unless the process is *proven* gone. Ambiguous counts as alive for a gate."""
+    return _pid_state(pid) != "dead"
 
 
 def _create_time(pid: int) -> Optional[float]:
@@ -160,6 +214,39 @@ def start(
 
 
 REFUSED_PREFIX = "hermes-worker-refused-"
+REFUSED_MAX_AGE_DAYS = 7
+
+
+def recent_launch_refusals(
+    install_root: Path | str | None = None, *, within_hours: float = 24.0
+) -> list:
+    """Launches that refused to start, newest first, pruned to ``REFUSED_MAX_AGE_DAYS``.
+
+    A refused launch exits like a crash, so the board shows nothing and the reason sits in a
+    per-task log nobody reads. This is what puts it in front of a human instead, at the moment
+    an update is being considered.
+    """
+    try:
+        directory = liveness_dir(install_root=install_root)
+    except Exception:  # health: allow BLE001 -- reporting must never block the gate
+        return []
+    found = []
+    for path in sorted(directory.glob(f"{REFUSED_PREFIX}*.json")):
+        try:
+            age = _age_seconds(path)
+            if age is not None and age > REFUSED_MAX_AGE_DAYS * 24 * 60 * 60:
+                _unlink(path)
+                continue
+            if age is None or age > within_hours * 60 * 60:
+                continue
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # health: allow BLE001 -- one unreadable refusal is not the others
+            continue
+        if isinstance(record, dict):
+            record["path"] = str(path)
+            found.append(record)
+    found.sort(key=lambda record: record.get("at") or 0.0, reverse=True)
+    return found
 
 
 def record_launch_refusal(
@@ -359,21 +446,26 @@ def refusal_message(records: list[dict]) -> str:
             "other-user processes). Installing would replace the tree under a live worker.\n"
             "  Update from an account that can read that process, or wait until it exits."
         )
+        # Always name the file, not only past the bound: the escape the refusal promises is
+        # useless while the operator cannot find the record it is talking about.
+        paths = "\n".join(
+            f"  {record.get('path')}" for record in unproven if record.get("path")
+        )
+        if paths:
+            message += (
+                "\n  If you can confirm no worker is running against this checkout, deleting "
+                f"the record below clears the refusal:\n{paths}"
+            )
         aged = [
             record
             for record in unproven
             if record.get("aged") or record.get("aged_unprovable")
         ]
         if aged:
-            # Never resolved automatically: the updater does not get to decide that an old and
-            # unprovable record is stale, because that is the hole this module exists to close.
-            paths = "\n".join(f"  {record.get('path')}" for record in aged)
             message += (
-                "\n  The record(s) below are more than six hours old, which does not settle "
-                "anything: runs can be uncapped or last four hours, and the record is written "
-                "once at run start. If you can confirm no worker is running against this "
-                "checkout, delete the record(s) and update again:\n"
-                f"{paths}"
+                "\n  Some of those records are more than six hours old, which settles nothing: "
+                "runs may be uncapped or last four hours, and the record is written once at run "
+                "start, so age is never accepted as proof that the process is gone."
             )
         parts.append(message)
     return "\n".join(parts)
