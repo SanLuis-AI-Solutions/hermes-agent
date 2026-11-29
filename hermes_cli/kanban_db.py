@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
+from hermes_cli.kanban_verdict import VerdictRefusedError
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -2658,6 +2659,7 @@ def complete_task(
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
+    reviewer_pool: Optional[Iterable] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2687,6 +2689,23 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     handoff_summary = summary if summary is not None else result
+    from hermes_cli import kanban_verdict as _verdict_gate
+    verdict_decision = _verdict_gate.evaluate(
+        conn, task_id, expected_run_id=expected_run_id, metadata=metadata,
+        force=force, reviewer_pool=reviewer_pool,
+    )
+    if verdict_decision.action == "review":
+        return _land_completion_in_review(
+            conn, task_id, decision=verdict_decision, metadata=metadata,
+            summary=handoff_summary, expected_run_id=expected_run_id, force=force, now=now,
+        )
+    verdict_record = verdict_decision.payload.get("record")
+    if verdict_decision.action == "unreviewed":
+        verdict_record = {**verdict_decision.payload, "verdict": "UNREVIEWED"}
+    if verdict_record is not None:
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        metadata["verdict"] = verdict_record.get("verdict")
+        metadata["verdict_record"] = verdict_record
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
@@ -2749,6 +2768,8 @@ def complete_task(
             _completed_event_payload(result, event_summary, verified_cards, metadata),
             run_id=run_id,
         )
+        if verdict_record is not None:
+            _verdict_gate.record(conn, task_id, verdict_record, run_id)
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
@@ -4262,3 +4283,51 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_survived_termination,
     _worker_terminal_timeout_env,
 )
+
+
+def _land_completion_in_review(
+    conn: sqlite3.Connection, task_id: str, *, decision, metadata: Optional[dict],
+    summary: Optional[str], expected_run_id: Optional[int] = None,
+    force: bool = False, now: Optional[int] = None,
+) -> bool:
+    """A change card's completion attempt lands in ``review``, not ``done``.
+
+    The completion is not discarded: ``summary`` and ``metadata`` ride the
+    ordinary ``review_requested`` handoff -- which stages declared artifacts,
+    records implementer/reviewer provenance, and assigns the candidate
+    reviewer -- and the gate's own record (author, author family, judged
+    subject, change evidence) is appended as ``verdict_required`` so the
+    reviewer knows exactly what a verdict must name.
+
+    Why :func:`request_review` and not a new lane: the review column already
+    reassigns the card to the reviewer, and a REQUEST_CHANGES answer routes
+    back through :func:`request_changes`. The gate adds one transition and no
+    second review mechanism.
+
+    Cannot stall: this returns the handoff's ``ok`` and never raises for the
+    gate's own reasons. A refusal (a live claim the caller does not own,
+    unsatisfied parents) leaves the card ``running``, where the worker can
+    retry its completion -- no path leaves the card in neither ``done`` nor a
+    state the dispatcher will pick up.
+    """
+    from hermes_cli import kanban_verdict as _verdict_gate
+
+    row = conn.execute(
+        "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    run_id = expected_run_id
+    if run_id is None and row is not None and row["current_run_id"] is not None:
+        run_id = int(row["current_run_id"])
+    payload = decision.payload
+    reviewer = (payload.get("reviewer") or {}).get("profile")
+    ok = request_review(
+        conn, task_id, summary=summary, metadata=metadata, reviewer=reviewer,
+        expected_run_id=expected_run_id, force=force,
+    )
+    if not ok:
+        return False
+    with write_txn(conn):
+        _verdict_gate.record_review_required(
+            conn, task_id, decision, run_id, summary=summary,
+        )
+    return True

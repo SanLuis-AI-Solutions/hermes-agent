@@ -1152,6 +1152,29 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verdicts(args: argparse.Namespace) -> int:
+    """Done cards that never received an independent PASS verdict.
+
+    The weekly TeamOps number, read straight off the board: a card counted here
+    reached ``done`` with no verdict event from a different profile and a
+    different model family. Cards completed before the gate existed have no
+    verdict event at all, so they are counted honestly (unreviewed) rather than
+    assumed clean. Read-only: no writes, no lock.
+    """
+    from hermes_cli import kanban_verdict as kv
+    with kbc.connect_closing() as conn:
+        report = kv.unreviewed_completions(conn)
+    if _json_out(args, report):
+        return 0
+    print(f"unreviewed completions: {report['unreviewed']} of {report['total_done']} done "
+          f"({report['ratio'] * 100:.1f}%)")
+    for row in report["tasks"][:20]:
+        print(f"  {row['id']}  {(row['assignee'] or '-'):16s}  {(row['title'] or '')[:60]}")
+    if report["unreviewed"] > 20:
+        print(f"  ... {report['unreviewed'] - 20} more (--json for the full list)")
+    return 0
+
+
 def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
     """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
     in when the target IS that session's chat and no id was given. An agent running this command
@@ -1353,6 +1376,7 @@ _HANDLERS = {
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
+    "verdicts": _cmd_verdicts,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
