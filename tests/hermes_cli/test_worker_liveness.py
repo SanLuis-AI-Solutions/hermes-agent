@@ -306,3 +306,43 @@ def test_the_bootstrap_refuses_the_launch_when_the_publish_failed():
     assert published < guard < launch, (
         "a failed publish must refuse the launch before prepare_launch releases the marker"
     )
+
+
+def test_a_record_that_cannot_be_read_refuses_the_update_and_is_kept(tmp_path, monkeypatch):
+    """Exists-but-unreadable is not the same fact as gone, and must not be reported as none."""
+    root = _checkout(tmp_path, monkeypatch)
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text("{this is not json", encoding="utf-8")
+
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None, "a record that exists but cannot be read must refuse the update"
+    assert "could not be read" in refusal.message, refusal.message
+    assert path.exists(), "an unreadable record may be a live run's only evidence; keep it"
+
+
+def test_a_record_that_cannot_be_read_older_than_any_run_is_dropped(tmp_path, monkeypatch):
+    """The same aged bound applies, so an unreadable file cannot fence an update forever."""
+    root = _checkout(tmp_path, monkeypatch)
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text("{still not json", encoding="utf-8")
+    old = time.time() - (worker_liveness.UNPROVABLE_MAX_AGE_SECONDS + 3600)
+    os.utime(path, (old, old))
+
+    assert evaluate_update_admission(root) is None
+    assert not path.exists()
+
+
+def test_a_directory_that_cannot_be_listed_raises_instead_of_reporting_no_workers(
+    tmp_path, monkeypatch
+):
+    """A directory that cannot be read is not a directory with no workers in it."""
+    root = _checkout(tmp_path, monkeypatch)
+
+    def _denied(self, pattern):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(type(root / ".git"), "glob", _denied)
+
+    with pytest.raises(worker_liveness.LivenessUnreadable):
+        worker_liveness.read_live(root)

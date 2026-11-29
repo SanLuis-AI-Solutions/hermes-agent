@@ -43,6 +43,10 @@ SCHEMA = 2
 # a permanently unreadable pid cannot fence updates forever.
 UNPROVABLE_MAX_AGE_SECONDS = 6 * 60 * 60
 
+# Distinguishes "the file is gone" from "the file is there and I could not read it". Collapsing
+# the two is what let a live worker's record be dropped and an update admitted underneath it.
+_UNREADABLE = object()
+
 logger = logging.getLogger(__name__)
 
 
@@ -175,12 +179,32 @@ def clear(path: Optional[Path]) -> None:
         _unlink(Path(path))
 
 
-def _read(path: Path) -> Optional[dict]:
+class LivenessUnreadable(RuntimeError):
+    """The liveness directory exists but its contents could not be listed.
+
+    Raised instead of returning an empty list: an empty list means "no worker is live", and
+    that is a claim this module can only make when it actually looked.
+    """
+
+
+def _read(path: Path):
+    """Return the record, ``None`` when the file is gone, or ``_UNREADABLE``.
+
+    A record that exists but cannot be parsed is not the same fact as a record that is gone.
+    The first may be a live worker's only evidence that it is running, so it must never be
+    read as "no worker here".
+    """
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
-    return record if isinstance(record, dict) else None
+    except OSError:
+        return _UNREADABLE
+    try:
+        record = json.loads(text)
+    except ValueError:
+        return _UNREADABLE
+    return record if isinstance(record, dict) else _UNREADABLE
 
 
 def read_live(install_root: Path | str | None = None) -> list[dict]:
@@ -189,9 +213,11 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
     Live and unprovable records are both returned — both must refuse the update — and are
     told apart by ``identity_verified``. Only a dead pid, a proven different incarnation, a
     schema-1 record with no recorded identity, or an unprovable record older than
-    ``UNPROVABLE_MAX_AGE_SECONDS`` is stale, and only those files are unlinked. An
-    unreadable file cannot be judged at all and is dropped: a worker rewrites its record only
-    at run start, so nothing would ever repair it, and a live pid keeps publishing.
+    ``UNPROVABLE_MAX_AGE_SECONDS`` is stale, and only those files are unlinked. A record that
+    exists but cannot be read is returned as unproven rather than dropped, on the same aged
+    bound: it may be a live worker's only evidence that it is running. When the directory
+    itself cannot be listed, :class:`LivenessUnreadable` is raised instead of returning "no
+    workers", because that is a claim this module can only make when it actually looked.
     """
     found: list[dict] = []
     try:
@@ -199,12 +225,38 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
         if not directory.is_dir():
             return found
         candidates = sorted(directory.glob(f"{LIVENESS_PREFIX}*{LIVENESS_SUFFIX}"))
-    except OSError:
-        return found
+    except OSError as exc:
+        # Nothing shows that no worker is using this tree, so refuse rather than report "none".
+        raise LivenessUnreadable(f"cannot list worker liveness records: {exc}") from exc
     for path in candidates:
         record = _read(path)
         if record is None:
-            _unlink(path)
+            continue
+        if record is _UNREADABLE:
+            age = _age_seconds(path)
+            if age is not None and age > UNPROVABLE_MAX_AGE_SECONDS:
+                logger.warning(
+                    "Dropping unreadable worker liveness record %s: older than any run could "
+                    "be (%.1f hours)",
+                    path.name,
+                    age / 3600.0,
+                )
+                _unlink(path)
+                continue
+            logger.warning(
+                "Worker liveness record %s exists but cannot be read; treating it as unproven "
+                "rather than stale, because it may be a live run's only evidence",
+                path.name,
+            )
+            found.append(
+                {
+                    "pid": None,
+                    "task": None,
+                    "identity_verified": False,
+                    "unreadable": True,
+                    "path": str(path),
+                }
+            )
             continue
         try:
             pid = int(record.get("pid"))
@@ -237,6 +289,11 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
 
 
 def _describe(record: dict) -> str:
+    if record.get("unreadable"):
+        return (
+            f"{record.get('path')}: a liveness record that exists but could not be read, so it "
+            "cannot be shown to be stale"
+        )
     task = record.get("task") or "unknown task"
     run = record.get("run_id")
     detail = f"worker pid {record.get('pid')} (task {task}"
