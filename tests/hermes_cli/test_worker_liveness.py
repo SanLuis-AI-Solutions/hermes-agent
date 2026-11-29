@@ -108,8 +108,12 @@ def test_a_live_pid_with_a_wrong_creation_time_is_stale(tmp_path, monkeypatch):
     assert not path.exists(), "a mismatched incarnation is stale and must be dropped"
 
 
-def test_a_file_without_a_creation_time_is_stale(tmp_path, monkeypatch):
-    """Identity cannot be judged from a pid alone, so an unjudgeable file does not fence."""
+def test_a_file_without_a_creation_time_is_unproven_not_stale(tmp_path, monkeypatch):
+    """A schema-1 record carries no proof, so it keeps its file and refuses.
+
+    It used to be treated as stale and unlinked, which dropped a live process out of the set —
+    the same collapse fixed for the schema-2 and unreadable cases.
+    """
     root = _checkout(tmp_path, monkeypatch)
     path = worker_liveness.liveness_path(os.getpid(), install_root=root)
     path.write_text(
@@ -117,8 +121,11 @@ def test_a_file_without_a_creation_time_is_stale(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    assert evaluate_update_admission(root) is None
-    assert not path.exists()
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None, "no proof is not the same fact as proof against"
+    assert path.exists(), "the record is the only evidence the process had a run at all"
+    assert "could not be verified" in refusal.message, refusal.message
 
 
 def test_an_uncheckable_gate_refuses_the_update_and_says_why(tmp_path, monkeypatch):

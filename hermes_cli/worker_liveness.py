@@ -85,19 +85,13 @@ def _create_time(pid: int) -> Optional[float]:
     return process_create_time(pid)
 
 
-def _schema_of(record: dict) -> int:
-    try:
-        return int(record.get("schema", 1))
-    except (TypeError, ValueError):
-        return 1
-
-
 def _identity_verdict(pid: int, record: dict) -> Optional[bool]:
     """Judge the record against the process that holds ``pid`` *now*.
 
     ``True``  — the recorded incarnation is the live one.
-    ``False`` — stale: a different incarnation, or a record that never carried proof.
-    ``None``  — unprovable: the pid is alive but its creation time cannot be read.
+    ``False`` — stale: the record names a different incarnation than the pid holds now.
+    ``None``  — unprovable: the pid is alive but nothing proves which incarnation it is —
+    the creation time cannot be read, or the record carries none at all.
 
     ``None`` is deliberately not ``False``. Collapsing "cannot prove" into "stale" made
     ``read_live`` unlink a live worker's record and admit the update underneath it.
@@ -106,12 +100,11 @@ def _identity_verdict(pid: int, record: dict) -> Optional[bool]:
 
     claimed = _as_ct(record.get("create_time"))
     if claimed is None:
-        if _schema_of(record) >= 2:
-            # A schema-2 record promised an identity and carries none. The process is alive,
-            # so this is unproven, not stale — the file must survive and fence the update.
-            return None
-        # Schema 1 never recorded an identity, so there is no proof to weigh: stale.
-        return False
+        # No creation time in the record, whatever its schema: the pid is alive and nothing
+        # weighs for or against it, so this is unproven, not stale. Treating a schema-1 record
+        # as stale unlinked a live worker's only evidence, which is the same collapse the
+        # schema-2 and unreadable cases were fixed for. A human clears it.
+        return None
     actual = _create_time(pid)
     if actual is None:
         return None
