@@ -6,17 +6,28 @@ exception. The update admission gate refuses while a file names a pid that is
 still alive: an install under a running worker replaces files that process is
 executing.
 
-A file whose pid is gone is STALE, and so is a file whose recorded creation time does
-not match the process now holding that pid: a killed run cannot clean up and pids are
-reused, so liveness judges *identity*, never a bare pid. A stale file must never block an
-update forever: :func:`read_live` drops it and reports nothing. Writes are atomic (tmp
-sibling + ``os.replace``) so a reader never sees a half-written file and mistakes a live
-run for a stale one.
+Liveness judges *identity*, never a bare pid, and it has three outcomes — not two:
+
+* LIVE — the pid is alive and its process creation time matches the record. The
+  update refuses.
+* STALE — the pid is gone, or its creation time is readable and differs. A killed
+  run cannot clean up and pids are reused, so the record is dropped and the update
+  is admitted.
+* UNPROVABLE — the pid is alive and its creation time cannot be read (Windows
+  denies ``PROCESS_QUERY_LIMITED_INFORMATION`` for elevated and other-user
+  processes). The process exists and nothing shows it is a different incarnation,
+  so the update refuses and the record is *kept*: it is the only evidence that run
+  exists, and deleting it is what would turn the gate into a hole. Only a record
+  older than any run could be (``UNPROVABLE_MAX_AGE_SECONDS``) is dropped.
+
+Writes are atomic (tmp sibling + ``os.replace``) so a reader never sees a
+half-written file and mistakes a live run for a stale one.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -25,6 +36,14 @@ from typing import Optional
 LIVENESS_PREFIX = "hermes-worker-live-"
 LIVENESS_SUFFIX = ".json"
 SCHEMA = 2
+
+# An UNPROVABLE record is kept and refuses the update. A worker run cannot outlive its
+# runtime cap (1500 s today), so a record that has stayed unprovable for six hours is older
+# than any run that could own it: it is dropped as stale (with a warning naming the pid) so
+# a permanently unreadable pid cannot fence updates forever.
+UNPROVABLE_MAX_AGE_SECONDS = 6 * 60 * 60
+
+logger = logging.getLogger(__name__)
 
 
 def _install_root() -> Path:
@@ -59,19 +78,45 @@ def _create_time(pid: int) -> Optional[float]:
     return process_create_time(pid)
 
 
-def _identity_matches(pid: int, recorded) -> bool:
-    """True only when ``recorded`` names the incarnation that holds ``pid`` now.
+def _schema_of(record: dict) -> int:
+    try:
+        return int(record.get("schema", 1))
+    except (TypeError, ValueError):
+        return 1
 
-    A reused pid passes ``_pid_alive`` but fails this, so a killed run's leftover file cannot
-    fence updates until an unrelated long-lived process exits.
+
+def _identity_verdict(pid: int, record: dict) -> Optional[bool]:
+    """Judge the record against the process that holds ``pid`` *now*.
+
+    ``True``  — the recorded incarnation is the live one.
+    ``False`` — stale: a different incarnation, or a record that never carried proof.
+    ``None``  — unprovable: the pid is alive but its creation time cannot be read.
+
+    ``None`` is deliberately not ``False``. Collapsing "cannot prove" into "stale" made
+    ``read_live`` unlink a live worker's record and admit the update underneath it.
     """
     from hermes_cli.update_lock import CREATE_TIME_TOLERANCE_SECONDS, _as_ct
 
-    claimed = _as_ct(recorded)
+    claimed = _as_ct(record.get("create_time"))
     if claimed is None:
+        if _schema_of(record) >= 2:
+            # A schema-2 record promised an identity and carries none. The process is alive,
+            # so this is unproven, not stale — the file must survive and fence the update.
+            return None
+        # Schema 1 never recorded an identity, so there is no proof to weigh: stale.
         return False
     actual = _create_time(pid)
-    return actual is not None and abs(actual - claimed) <= CREATE_TIME_TOLERANCE_SECONDS
+    if actual is None:
+        return None
+    return abs(actual - claimed) <= CREATE_TIME_TOLERANCE_SECONDS
+
+
+def _age_seconds(path: Path) -> Optional[float]:
+    """Seconds since the record was written, or None when its mtime cannot be read."""
+    try:
+        return max(0.0, time.time() - path.stat().st_mtime)
+    except OSError:
+        return None
 
 
 def _unlink(path: Path) -> None:
@@ -101,7 +146,9 @@ def start(
             "run_id": run_id if run_id is not None else os.environ.get("HERMES_KANBAN_RUN_ID"),
             "started": time.time(),
             # Identity, not just a number: read_live() requires this to match the process
-            # that currently holds pid, so a reused pid is stale rather than live.
+            # that currently holds pid, so a reused pid is stale rather than live. When the
+            # probe fails the record carries no proof, which read_live() treats as
+            # UNPROVABLE (refuse, keep) rather than stale — a live run must never vanish.
             "create_time": _create_time(pid),
         }
         tmp = path.with_name(f"{path.name}.tmp-{pid}")
@@ -139,8 +186,12 @@ def _read(path: Path) -> Optional[dict]:
 def read_live(install_root: Path | str | None = None) -> list[dict]:
     """Records of workers still running against this tree; stale files are removed.
 
-    Unreadable files count as stale: an unjudgeable marker must not fence anything
-    forever, and the live worker rewrites its own file only once at run start.
+    Live and unprovable records are both returned — both must refuse the update — and are
+    told apart by ``identity_verified``. Only a dead pid, a proven different incarnation, a
+    schema-1 record with no recorded identity, or an unprovable record older than
+    ``UNPROVABLE_MAX_AGE_SECONDS`` is stale, and only those files are unlinked. An
+    unreadable file cannot be judged at all and is dropped: a worker rewrites its record only
+    at run start, so nothing would ever repair it, and a live pid keeps publishing.
     """
     found: list[dict] = []
     try:
@@ -160,11 +211,28 @@ def read_live(install_root: Path | str | None = None) -> list[dict]:
         except (TypeError, ValueError):
             _unlink(path)
             continue
-        if _pid_alive(pid) and _identity_matches(pid, record.get("create_time")):
-            record["path"] = str(path)
-            found.append(record)
-        else:
+        if not _pid_alive(pid):
             _unlink(path)
+            continue
+        verdict = _identity_verdict(pid, record)
+        if verdict is False:
+            _unlink(path)
+            continue
+        if verdict is None:
+            age = _age_seconds(path)
+            if age is not None and age > UNPROVABLE_MAX_AGE_SECONDS:
+                logger.warning(
+                    "Dropping worker liveness record %s: pid %s is alive but its identity has "
+                    "been unprovable for %.1f hours, longer than any run can last",
+                    path.name,
+                    pid,
+                    age / 3600.0,
+                )
+                _unlink(path)
+                continue
+        record["identity_verified"] = verdict is True
+        record["path"] = str(path)
+        found.append(record)
     return found
 
 
@@ -181,11 +249,27 @@ def _describe(record: dict) -> str:
 
 
 def refusal_message(records: list[dict]) -> str:
-    """The refusal an update prints while a worker run is live."""
-    holders = "\n".join(f"  {_describe(record)}" for record in records)
-    return (
-        "✗ An update cannot run while a Kanban worker is using this checkout:\n"
-        f"{holders}\n"
-        "  Installing would replace files that running worker executes. Wait for that run "
-        "to finish, then update again."
-    )
+    """The refusal an update prints while a worker run is live, or cannot be ruled out."""
+    proven = [record for record in records if record.get("identity_verified", True)]
+    unproven = [record for record in records if not record.get("identity_verified", True)]
+    parts: list[str] = []
+    if proven:
+        holders = "\n".join(f"  {_describe(record)}" for record in proven)
+        parts.append(
+            "✗ An update cannot run while a Kanban worker is using this checkout:\n"
+            f"{holders}\n"
+            "  Installing would replace files that running worker executes. Wait for that run "
+            "to finish, then update again."
+        )
+    if unproven:
+        holders = "\n".join(f"  {_describe(record)}" for record in unproven)
+        parts.append(
+            "✗ An update cannot run: a Kanban worker is alive against this checkout but its "
+            "identity could not be verified:\n"
+            f"{holders}\n"
+            "  The process holds that pid and this check could not read its start time, so the "
+            "record cannot be shown to be stale (Windows denies that read for elevated or "
+            "other-user processes). Installing would replace the tree under a live worker.\n"
+            "  Update from an account that can read that process, or wait until it exits."
+        )
+    return "\n".join(parts)

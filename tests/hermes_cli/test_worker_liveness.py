@@ -8,11 +8,13 @@ is dropped by the read, so it can never block an update forever.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -174,3 +176,122 @@ def test_the_bootstrap_publishes_before_it_calls_prepare_launch():
     publish = source.index("_publish_worker_liveness(_root)")
     launch = source.index("prepare_launch(_root, sys.argv[1:])")
     assert publish < launch, "the liveness file must exist before prepare_launch can release the marker"
+
+
+def test_an_unprovable_identity_refuses_the_update_and_keeps_the_file(tmp_path, monkeypatch):
+    """Alive but unreadable is not dead: keep the record and refuse, never unlink.
+
+    Windows denies ``PROCESS_QUERY_LIMITED_INFORMATION`` for elevated and other-user pids, so
+    ``_create_time`` returns None for a process the aliveness probe counts as live. Dropping
+    the record there turned the gate into a hole: the worker kept running, unseen.
+    """
+    root = _checkout(tmp_path, monkeypatch)
+    from hermes_cli.update_lock import process_create_time
+
+    owned = process_create_time(os.getpid())
+    assert owned is not None, "this process must have a creation time to record"
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text(
+        json.dumps({
+            "schema": 2, "pid": os.getpid(), "task": "t_unprovable", "run_id": 5,
+            "started": 0.0, "create_time": owned,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(worker_liveness, "_create_time", lambda pid: None)
+
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None, "an unprovable live worker must still refuse the update"
+    assert "identity could not be verified" in refusal.message, refusal.message
+    assert str(os.getpid()) in refusal.message, refusal.message
+    assert path.exists(), "the record is the only evidence of that run; it must survive"
+
+
+def test_a_schema2_record_published_without_a_creation_time_still_refuses(tmp_path, monkeypatch):
+    """``start()`` writes ``create_time: None`` when its probe fails — that is unproven, not stale."""
+    root = _checkout(tmp_path, monkeypatch)
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text(
+        json.dumps({
+            "schema": 2, "pid": os.getpid(), "task": "t_probe_failed", "run_id": 6,
+            "started": 0.0, "create_time": None,
+        }),
+        encoding="utf-8",
+    )
+
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None, "a schema-2 record with no identity is unproven, not stale"
+    assert "identity could not be verified" in refusal.message, refusal.message
+    assert path.exists(), "a live run must never become invisible because its probe failed"
+
+
+def test_an_unprovable_record_older_than_any_run_is_dropped(tmp_path, monkeypatch):
+    """A run cannot outlive its cap: six-hour-old unprovable evidence is stale."""
+    root = _checkout(tmp_path, monkeypatch)
+    from hermes_cli.update_lock import process_create_time
+
+    owned = process_create_time(os.getpid())
+    assert owned is not None
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text(
+        json.dumps({
+            "schema": 2, "pid": os.getpid(), "task": "t_ancient", "run_id": 7,
+            "started": 0.0, "create_time": owned,
+        }),
+        encoding="utf-8",
+    )
+    stale = time.time() - 7 * 60 * 60
+    os.utime(path, (stale, stale))
+    monkeypatch.setattr(worker_liveness, "_create_time", lambda pid: None)
+
+    assert evaluate_update_admission(root) is None, (
+        "an unprovable record older than any possible run must not fence forever"
+    )
+    assert not path.exists(), "the aged record is stale and must be dropped"
+
+
+def _bootstrap_function(name: str):
+    """Compile one top-level function out of ``hermes_bootstrap`` without running its import."""
+    source = (pathlib.Path(__file__).resolve().parents[2] / "hermes_bootstrap.py").read_text(
+        encoding="utf-8"
+    )
+    func = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    namespace: dict = {"os": os, "sys": sys}
+    exec(compile(ast.Module(body=[func], type_ignores=[]), "<hermes_bootstrap>", "exec"), namespace)
+    return namespace[name]
+
+
+def test_a_failed_publish_is_reported_and_returns_none(tmp_path, monkeypatch, capsys):
+    """A worker that could not publish must not look like one that did."""
+    publish = _bootstrap_function("_publish_worker_liveness")
+
+    def _boom(install_root=None):
+        raise OSError("git dir is read-only")
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_publish_fail")
+    monkeypatch.setattr(worker_liveness, "publish_before_launch", _boom)
+
+    assert publish(tmp_path) is None
+    err = capsys.readouterr().err
+    assert "could not be published" in err, err
+    assert str(os.getpid()) in err, err
+    assert "t_publish_fail" in err, err
+
+
+def test_the_bootstrap_refuses_the_launch_when_the_publish_failed():
+    """The guard sits between the publish and the release: no silent fall-through."""
+    source = (pathlib.Path(__file__).resolve().parents[2] / "hermes_bootstrap.py").read_text(
+        encoding="utf-8"
+    )
+    published = source.index("_published = _publish_worker_liveness(_root)")
+    guard = source.index("if _published is None")
+    launch = source.index("prepare_launch(_root, sys.argv[1:]")
+    assert published < guard < launch, (
+        "a failed publish must refuse the launch before prepare_launch releases the marker"
+    )
