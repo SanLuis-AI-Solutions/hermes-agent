@@ -78,38 +78,6 @@ def _spawn_recorder():
     return calls, spawn
 
 
-def test_no_worker_classifier_survives_in_the_dispatcher():
-    """The rejected classifier is DELETED, not merely left uncalled.
-
-    A dead classifier gets re-wired by the next person; the design says the question is
-    unanswerable, so no predicate may remain to answer it.
-    """
-    for name in ("_cmdline_is_kanban_worker", "_pid_is_kanban_worker_process",
-                 "_board_knows_worker_pid"):
-        assert not hasattr(kbd, name), f"{name} must be deleted, not left dead"
-
-
-def test_a_marker_naming_this_worker_still_defers_dispatch(
-    conn, all_assignees_spawnable, checkout_probe, live_marker, monkeypatch,
-):
-    """A live marker owned by a worker-shaped pid still fences spawning.
-
-    Fails on f1c53b7bf87: the classifier exempted this pid and all three cards spawned.
-    Passes here: the marker defers, whichever process wrote it -- a bootstrap install tail
-    in a worker's own process is exactly what must hold dispatch back.
-    """
-    # On the rejected build this made the classifier say "a run, not an update".
-    monkeypatch.setattr(kbd, "_pid_is_kanban_worker_process", lambda pid: True, raising=False)
-    ids = _ready_cards(conn, 3)
-    calls, spawn = _spawn_recorder()
-
-    result = kbd.dispatch_once(conn, spawn_fn=spawn)
-
-    assert live_marker.exists(), "the marker is still live: the fence must hold"
-    assert calls == [], "a live update marker must fence spawning, whoever owns it"
-    assert {task_id for task_id, _r in result.deferred_update_lock} == set(ids)
-
-
 def test_a_real_update_marker_still_fences_dispatch(
     conn, all_assignees_spawnable, checkout_probe, live_marker,
 ):

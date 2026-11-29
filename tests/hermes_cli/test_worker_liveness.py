@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import types
@@ -81,3 +82,95 @@ def test_a_run_that_raises_still_removes_the_liveness_file(tmp_path, monkeypatch
 
     assert seen, "the run holds a liveness file while it is live"
     assert list((root / ".git").glob("hermes-worker-live-*")) == []
+
+
+def test_a_live_pid_with_a_wrong_creation_time_is_stale(tmp_path, monkeypatch):
+    """A reused pid is not this run: the pid is live, the incarnation is not."""
+    root = _checkout(tmp_path, monkeypatch)
+    from hermes_cli.update_lock import process_create_time
+
+    owned = process_create_time(os.getpid())
+    assert owned is not None, "this process must have a creation time to contradict"
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text(
+        json.dumps({
+            "schema": 2, "pid": os.getpid(), "task": "t_reused", "run_id": 1,
+            "started": 0.0, "create_time": owned - 3600.0,
+        }),
+        encoding="utf-8",
+    )
+
+    assert evaluate_update_admission(root) is None, (
+        "a live pid whose creation time does not match must not refuse the update"
+    )
+    assert not path.exists(), "a mismatched incarnation is stale and must be dropped"
+
+
+def test_a_file_without_a_creation_time_is_stale(tmp_path, monkeypatch):
+    """Identity cannot be judged from a pid alone, so an unjudgeable file does not fence."""
+    root = _checkout(tmp_path, monkeypatch)
+    path = worker_liveness.liveness_path(os.getpid(), install_root=root)
+    path.write_text(
+        json.dumps({"pid": os.getpid(), "task": "t_old_schema", "started": 0.0}),
+        encoding="utf-8",
+    )
+
+    assert evaluate_update_admission(root) is None
+    assert not path.exists()
+
+
+def test_an_uncheckable_gate_refuses_the_update_and_says_why(tmp_path, monkeypatch):
+    """A gate that opens when it breaks is not a gate."""
+    root = _checkout(tmp_path, monkeypatch)
+
+    def _boom(install_root=None):
+        raise RuntimeError("liveness store unreadable")
+
+    monkeypatch.setattr(worker_liveness, "read_live", _boom)
+
+    refusal = evaluate_update_admission(root)
+
+    assert refusal is not None, "a liveness check that raises must refuse the update"
+    assert "liveness check failed" in refusal.message, refusal.message
+    assert "liveness store unreadable" in refusal.message, refusal.message
+
+
+def test_liveness_is_published_before_the_launch_releases_its_marker(tmp_path, monkeypatch):
+    """No moment may exist where the worker is live and nothing says so.
+
+    ``prepare_launch`` releases the marker in its tail and the child only publishes liveness
+    in ``main()``; the bootstrap publishes first, so the file is already there at release.
+    """
+    root = _checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_gap")
+    from hermes_cli.update_lock import UpdateLock
+
+    at_release: list[list] = []
+    real_release = UpdateLock.release
+
+    def _probe_release(self):
+        at_release.append(worker_liveness.read_live(root))
+        return real_release(self)
+
+    monkeypatch.setattr(UpdateLock, "release", _probe_release)
+    lock = UpdateLock(install_root=root, checkout_first=False)
+    assert lock.acquire(), "the marker is free in a fresh tmp tree"
+
+    # Exactly what hermes_bootstrap._publish_worker_liveness does before prepare_launch.
+    assert worker_liveness.publish_before_launch(root) is not None
+    lock.release()
+
+    assert at_release, "the release path must have run"
+    assert at_release[0] and at_release[0][0]["pid"] == os.getpid(), (
+        "at the instant the marker is released a liveness file must already name this live worker"
+    )
+
+
+def test_the_bootstrap_publishes_before_it_calls_prepare_launch():
+    """The one-line call site, pinned: publishing after prepare_launch reopens the window."""
+    source = (pathlib.Path(__file__).resolve().parents[2] / "hermes_bootstrap.py").read_text(
+        encoding="utf-8"
+    )
+    publish = source.index("_publish_worker_liveness(_root)")
+    launch = source.index("prepare_launch(_root, sys.argv[1:])")
+    assert publish < launch, "the liveness file must exist before prepare_launch can release the marker"
