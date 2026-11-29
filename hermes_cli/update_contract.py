@@ -83,7 +83,8 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
     """Return an :class:`UpdateRefusal` when in-place update must not run.
 
     ``None`` means the install is eligible for in-place update (git checkout or unknown-but-
-    mutable). Never raises; on any internal error it falls back to the heuristic layer only.
+    mutable). Never raises: an internal error in a safety check refuses the update instead of
+    admitting it, because a gate that opens when it breaks is not a gate.
     """
     if is_commit_build(project_root):
         return UpdateRefusal("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
@@ -99,7 +100,18 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
         if live_workers:
             return UpdateRefusal("worker-live", worker_liveness.refusal_message(live_workers), "")
     except Exception as exc:
-        logger.debug("Worker liveness admission check failed: %s", exc)
+        # Fail closed: if the check cannot run, nothing shows that no worker is using this
+        # tree, so admitting the update would replace files under a live run.
+        logger.warning("Worker liveness admission check failed: %s", exc)
+        return UpdateRefusal(
+            "worker-live-unverified",
+            "\u2717 An update cannot be shown to be safe: the Kanban worker liveness check "
+            f"failed ({type(exc).__name__}: {exc}).\n"
+            "  Nothing proves that no worker is using this checkout, so the update refuses "
+            "rather than replace files a running worker executes.\n"
+            "  Repair the check (or stop the workers), then update again.",
+            "",
+        )
 
     # Layer 1: baked provenance marker — authoritative when present.
     try:

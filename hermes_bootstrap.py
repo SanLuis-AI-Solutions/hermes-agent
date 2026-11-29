@@ -583,12 +583,31 @@ from hermes_cli._early_recovery import recover_if_needed
 
 from hermes_cli._parser import command_argv
 
+def _publish_worker_liveness(root) -> None:
+    """A kanban worker covers the launch: the file exists before the marker can be released.
+
+    ``prepare_launch`` below releases the update marker in its tail, and the relaunched child
+    only publishes liveness when it reaches ``main()``. In between the process holds neither
+    the marker nor a file, and an updater could start replacing the tree it is about to
+    import. Best effort: a coverage file must never fail a launch.
+    """
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        return
+    try:
+        from hermes_cli import worker_liveness
+
+        worker_liveness.publish_before_launch(root)
+    except Exception:  # health: allow BLE001 -- coverage is advisory; the launch must proceed
+        pass
+
+
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
 if not _pm_repair:
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
     try:
+        _publish_worker_liveness(_root)
         _launch_python = prepare_launch(_root, sys.argv[1:])
         if _launch_python is not None:
             _main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
