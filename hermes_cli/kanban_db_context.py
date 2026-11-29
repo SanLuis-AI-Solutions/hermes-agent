@@ -170,9 +170,12 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
             f"### Attempt {first_shown_idx + offset} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
         )
         if run.summary and run.summary.strip():
-            lines.append(_ctx_cap(run.summary))
+            # Cap first, then quote: _ctx_quote prefixes every line, so the truncation notice
+            # lands inside the block instead of escaping it as a bare line.
+            lines.extend(_ctx_quote(_ctx_cap(run.summary)))
         if run.error and run.error.strip():
-            lines.append(f"_error_: {_ctx_cap(run.error)}")
+            lines.append("_error_:")
+            lines.extend(_ctx_quote(_ctx_cap(run.error)))
         meta_line = _ctx_metadata_line(run.metadata)
         if meta_line:
             lines.append(meta_line)
@@ -302,7 +305,7 @@ def _ctx_quote(text: str) -> list[str]:
     Summary and record bodies are model-written text: a line reading ``## Comment thread``
     inside one would otherwise forge a section of this context and the worker cannot tell it
     from the real one. The comment-thread render already uses this framing for the same reason;
-    the resume render matches it rather than inventing a second convention.
+    the resume and prior-attempt renders match it rather than inventing a second convention.
     """
     out = [f"> {ln}" if ln.strip() else ">" for ln in (text or "").splitlines()]
     return out or [">"]
