@@ -1366,12 +1366,33 @@ def get_ticker_last_error() -> Optional[str]:
 
 # --- Job CRUD Operations ---
 
+_PARSE_READ_ATTEMPTS = 6
+_PARSE_READ_BACKOFF_SECONDS = 0.02
+
+
 def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
     """Tolerant jobs.json parse -> ``(data, used_strict_fallback)``: utf-8-sig absorbs a BOM, strict
     failure retries with ``strict=False``. IO/fallback errors propagate (caller decides repair vs
-    bail)."""
-    with open(jobs_file, "r", encoding="utf-8-sig") as f:
-        raw = f.read()
+    bail).
+
+    On Windows a concurrent ``atomic_replace`` of this file can transiently deny a reader
+    (``PermissionError``/Errno 13). Retry the open with a short backoff; a real permission fault
+    still raises after the last attempt, and a missing file raises immediately."""
+    raw = None
+    delay = _PARSE_READ_BACKOFF_SECONDS
+    for attempt in range(_PARSE_READ_ATTEMPTS):
+        try:
+            with open(jobs_file, "r", encoding="utf-8-sig") as f:
+                raw = f.read()
+            break
+        except PermissionError:
+            if attempt == _PARSE_READ_ATTEMPTS - 1:
+                raise
+            logger.warning(
+                "jobs.json read denied (attempt %d/%d) - retrying in %.0f ms (concurrent rewrite)",
+                attempt + 1, _PARSE_READ_ATTEMPTS, delay * 1000)
+            time.sleep(delay)
+            delay *= 2
     try:
         return json.loads(raw), False
     except json.JSONDecodeError:

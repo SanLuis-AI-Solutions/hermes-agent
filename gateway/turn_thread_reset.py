@@ -41,8 +41,11 @@ def reset_reused_thread_state() -> None:
     if interrupt is not None:
         interrupt.set_interrupt(False, tid)  # clears the bit, its reason and a pending yield
     sudo = sys.modules.get("tools.terminal_tool_sudo")
-    if sudo is not None:
-        with sudo._sudo_password_cache_lock:
+    # A module another thread is still importing sits in sys.modules without its lock yet; it
+    # cannot hold a thread-scoped password either, so there is nothing to clear.
+    lock = getattr(sudo, "_sudo_password_cache_lock", None)
+    if lock is not None:
+        with lock:
             sudo._sudo_password_cache.pop(f"thread:{tid}", None)
     for module_name, attr in _PER_TURN_THREAD_LOCALS:
         local = getattr(sys.modules.get(module_name), attr, None)
