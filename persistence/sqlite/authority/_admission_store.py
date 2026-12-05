@@ -93,7 +93,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                 # and passes the owner's gate. A live worker (or no proof of its identity) keeps
                 # today's behaviour below.
                 raise_gate(gate)
-                return _readmit_unknown(conn, old, epoch=epoch, payload_json=encoded,
+                return _readmit_unknown(conn, old, epoch=epoch, payload_json=stored_payload,
                                         digest=digest, intent=intent), True
             if replaces is not None:
                 check_replaced_input(conn, replaces.admission_id,
